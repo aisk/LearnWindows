@@ -66,7 +66,7 @@ WI7 Part 1 Ch.6 的 `!irp` 实验里能看到一次 NTFS 写入在 Win10 上经�
 Linux 每个块设备都可以选调度器：`/sys/block/nvme0n1/queue/scheduler` 里有 `none`、`mq-deadline`、`kyber`、`bfq`，cgroup v2 还有 `io.weight`/`io.max`/`io.latency`。**Windows 没有对应的东西**，没有电梯算法可以换，也没有通用的按组限速。
 
 - 请求按 FIFO 进入 storport 的队列，排序和合并基本交给硬件（NCQ、NVMe 多队列）。
-- 能调的只有 **I/O 优先级**（详见 [06 I/O 优先级](07-io.md#io-优先级)）：Very Low 的 idle 退让策略由 classpnp 实现，所以对所有磁盘都有效。按 WI7 的说法，分层优先级策略只有 ataport 和 usbstor 实现，storport/scsiport 不实现。所有 port 驱动都会把 Critical（内存管理器分页 I/O）插到队首。
+- 能调的只有 **I/O 优先级**（详见 [07 I/O 优先级](07-io.md#io-优先级)）：Very Low 的 idle 退让策略由 classpnp 实现，所以对所有磁盘都有效。按 WI7 的说法，分层优先级策略只有 ataport 和 usbstor 实现，storport/scsiport 不实现。所有 port 驱动都会把 Critical（内存管理器分页 I/O）插到队首。
 - 存储 QoS：Hyper-V / Storage Spaces Direct 有 Storage QoS 策略（`New-StorageQosPolicy`），作用范围是 VM 虚拟盘，不是通用的进程级控制。前面栈里的 iorate.sys 看名字是 I/O 速率控制过滤驱动，公开资料很少（不确定）。
 
 ## 分区表：MBR 与 GPT
@@ -93,7 +93,7 @@ GPT 分区属性里有 `GPT_BASIC_DATA_ATTRIBUTE_NO_DRIVE_LETTER`、`..._HIDDEN`
 
 - **基本盘**（basic disk）：一个分区对应一个卷。partmgr 解析分区表，volmgr 给每个分区创建一个卷 PDO（`\Device\HarddiskVolumeN`）。这是绝大多数机器的情况。
 - **动态盘**（dynamic disk）：由 LDM（Logical Disk Manager，volmgrx.sys）管理。磁盘末尾有约 1 MB 的 LDM 数据库，描述 simple、spanned、striped、mirrored、RAID-5（RAID-5 只在 Server 上有）卷，一个卷可以跨多块盘。≈ **md + LVM 的合体，但元数据格式私有**。
-- 动态盘已被微软标为弃用（只建议用于镜像启动卷之类的少数场景），新部署用 **Storage Spaces**。两者的区别（WI7 Part 2 Ch.11）：动态盘在**卷**层合成虚拟卷，原始磁盘仍然可见；Storage Spaces 在**磁盘**层合成虚拟磁盘，spaceport.sys 夹在 partmgr 和 disk 类驱动之间，上层看到的是一块普通的"磁盘"，可以再分区。
+- 动态盘已被微软标为弃用，官方建议改用基本盘或 **Storage Spaces**（要镜像启动卷时建议用硬件 RAID）。两者的区别（WI7 Part 2 Ch.11）：动态盘在**卷**层合成虚拟卷，原始磁盘仍然可见；Storage Spaces 在**磁盘**层合成虚拟磁盘，spaceport.sys 夹在 partmgr 和 disk 类驱动之间，上层看到的是一块普通的"磁盘"，可以再分区。
 - 基本盘 → 动态盘可以无损转换，反过来要先删光卷（`diskpart convert basic`）。
 
 设备名速查：
@@ -112,8 +112,8 @@ GPT 分区属性里有 `GPT_BASIC_DATA_ATTRIBUTE_NO_DRIVE_LETTER`、`..._HIDDEN`
 
 mountmgr.sys 相当于内核里的 udev + `/etc/fstab`：
 
-1. 卷设备到达时（PnP 设备接口通知），volmgr 向 mountmgr 报告这个卷的**唯一 ID**。MBR 盘上是磁盘签名 + 分区偏移，GPT 盘上是分区 GUID，具体编码以实测为准。
-2. mountmgr 为卷创建持久的 **卷 GUID 名**：`\GLOBAL??\Volume{xxxxxxxx-...}`，链接到 `\Device\HarddiskVolumeN`。这个 GUID 由 mountmgr 分配，不是 GPT 分区 GUID，也不是文件系统 UUID。
+1. 卷设备到达时（PnP 设备接口通知），mountmgr 向卷设备查询它的**唯一 ID**（`IOCTL_MOUNTDEV_QUERY_UNIQUE_ID`，由 volmgr 应答）。MBR 盘上是磁盘签名 + 分区偏移，GPT 盘上基于分区 GUID，具体编码以实测为准。
+2. mountmgr 为卷创建持久的 **卷 GUID 名**：`\GLOBAL??\Volume{xxxxxxxx-...}`，链接到 `\Device\HarddiskVolumeN`，并记进 `MountedDevices`。MBR 盘上这个 GUID 由 mountmgr 生成；GPT 基本盘上实测它通常就等于分区的 unique partition GUID（可以对比 `Get-Partition` 的 `Guid` 和 `AccessPaths`），但不要依赖这一点。它和文件系统的卷序列号/UUID 无关。
 3. 查 `HKLM\SYSTEM\MountedDevices`：如果这个唯一 ID 以前分配过盘符（值名 `\DosDevices\C:`），就沿用；否则（自动挂载开启、分区不是隐藏或 no-drive-letter）分配下一个空闲盘符，并写回注册表。
 4. 盘符本身只是 `\GLOBAL??\C:` 符号链接（见 [对象与句柄](03-objects-handles-registry.md)）。卷 GUID 路径和目录挂载点（NTFS 重解析点）见 [08](08-filesystem-cache.md#卷盘符与挂载点)。
 
@@ -166,6 +166,7 @@ New-StoragePool -FriendlyName pool1 -StorageSubSystemFriendlyName "Windows Stora
     -PhysicalDisks (Get-PhysicalDisk -CanPool $true)
 New-VirtualDisk -StoragePoolFriendlyName pool1 -FriendlyName vd1 `
     -ResiliencySettingName Mirror -ProvisioningType Thin -Size 2TB
+# Creating ReFS on client SKUs is limited (Pro for Workstations / Enterprise / Dev Drive); use NTFS otherwise
 Get-VirtualDisk vd1 | Get-Disk | Initialize-Disk -PassThru |
     New-Partition -AssignDriveLetter -UseMaximumSize | Format-Volume -FileSystem ReFS
 ```
@@ -228,13 +229,13 @@ vssadmin create shadow /for=C:        # Server SKUs only; on client use backup t
 | 位置 | fvevol.sys，卷栈上的过滤驱动，按扇区加解密，不认识文件 | dm-crypt target，在分区或 LV 之上 |
 | 算法 | 默认 XTS-AES-128（Win10 1511 起，可以配成 256） | 默认 aes-xts-plain64 |
 | 密钥层次 | FVEK（数据密钥）被 VMK 加密，VMK 再被一个或多个 **protector** 加密 | master key 被多个 keyslot 加密 |
-| Protector / keyslot | TPM、TPM+PIN、TPM+启动 USB 密钥、48 位**恢复密码**、恢复密钥文件、密码（数据盘）、AD/Entra 备份 | 口令、keyfile、`systemd-cryptenroll --tpm2-device`、FIDO2 |
+| Protector / keyslot | TPM、TPM+PIN、TPM+启动 USB 密钥、48 位**恢复密码**、恢复密钥文件（.bek）、密码（数据盘）、AD 账户/组 SID（数据盘） | 口令、keyfile、`systemd-cryptenroll --tpm2-device`、FIDO2 |
 | 元数据 | 卷内的 FVE 元数据块（多份冗余） | LUKS 头（分区开头） |
 | 启动 | 引导管理器在未加密的 ESP 上，TPM 用 PCR（Secure Boot 状态等）**封存** VMK，测量值变了就要求恢复密钥 | `/boot` 或 UKI 不加密，initramfs 解锁 |
 
 - **测量启动**是关键：固件、引导配置（比如 `bcdedit /debug on`，见 [20](20-tools-debugging.md)）、Secure Boot 策略一变，PCR 就对不上，开机时会要求输入恢复密钥。BIOS/固件升级前要先 `Suspend-BitLocker` 或 `manage-bde -protectors -disable C:`。暂停期间 VMK 用一个**明文的 clear key** 保护，数据仍然是加密的，但等于没有锁。TPM 与 Secure Boot 见 [安全](11-security.md)。
-- 新盘默认"仅加密已用空间"，转换在后台在线进行（`manage-bde -status` 能看到进度）。家庭版叫"设备加密"（Device Encryption），条件满足时自动开启，恢复密钥上传到 Microsoft 账户。
-- 自加密硬盘（eDrive，把加密交给 SSD 硬件）：自从 SSD 固件加密曝出漏洞（2018）后，系统默认改为软件加密。
+- 新盘可以选"仅加密已用空间"（设备加密默认就是这样），转换在后台在线进行（`manage-bde -status` 能看到进度）。家庭版没有完整的 BitLocker 管理界面，只有"设备加密"（Device Encryption）：硬件条件满足、登录 Microsoft 账户（或加入 Entra/AD）后自动开启，恢复密钥备份到账户里。恢复密钥也可以备份到 AD DS / Entra ID（这是备份，不是 protector）。
+- 自加密硬盘（eDrive，把加密交给 SSD 硬件）：2018 年多款 SSD 的硬件加密曝出漏洞，2019 年的更新起 BitLocker 默认改为软件加密。
 - WI7 Part 2 Ch.11 提到的 **encryption offload**：BitLocker 存在时，NTFS 可以把 EFS 的文件加密也交给 fvevol 去做（通过 IRP extension 传递文件偏移）。
 
 ```text
@@ -268,7 +269,7 @@ diskpart
 
 - 附加后 VHDX 就是一块真正的磁盘：有 `\\.\PhysicalDriveN`，走完整的 partmgr/volmgr/mountmgr 流程。所以 VHDX 里还能再开 BitLocker。ISO 用 `Mount-DiskImage` 挂成光驱。
 - **Native boot**：Windows 可以直接从 VHDX 启动（BCD 指向 `vhd=` 设备）。
-- Hyper-V 虚拟机、WSL2 的 `ext4.vhdx`、Windows 容器的层、Dev Drive 都用 VHDX（见 [虚拟化与容器](18-virtualization-containers.md)）。
+- Hyper-V 虚拟机、WSL2 的 `ext4.vhdx`、Windows 容器的 scratch 层都用 VHDX，Dev Drive 也常建在 VHDX 上（见 [虚拟化与容器](18-virtualization-containers.md)）。
 
 ## iSCSI、MPIO、TRIM
 
@@ -294,7 +295,7 @@ diskpart
 | 检查修复 | `chkdsk C: /scan`（在线，借助 VSS 快照）、`/spotfix`、`/f`、`/r`；`Repair-Volume`；`fsutil dirty query C:` | `fsck`（通常要卸载）、`xfs_repair`、`btrfs scrub` |
 | 性能 | `diskspd`、`Get-Counter '\PhysicalDisk(*)\Avg. Disk sec/Read'`、WPR 的 DiskIO | `fio`、`iostat -x` |
 
-NTFS 有**自愈**机制（Vista 起）：在线检测到元数据损坏时，在后台修复单个文件记录，修不了的问题记录下来（`fsutil repair query`、`chkdsk /scan` 可查看），等下次 `chkdsk /spotfix` 时离线处理。Windows 8 起的 chkdsk 拆成"在线扫描 + 短暂离线修复"两段，大卷的停机时间从小时级降到秒级。Linux 的 fsck 大多要求卸载，xfs/btrfs 则更依赖日志和在线 scrub。
+NTFS 有**自愈**机制（Vista 起）：在线检测到元数据损坏时，在后台修复单个文件记录，修不了的问题记录下来（`fsutil repair enumerate C: $Corrupt`、`chkdsk /scan` 可查看；`fsutil repair query C:` 只看自愈开关），等下次 `chkdsk /spotfix` 时离线处理。Windows 8 起的 chkdsk 拆成"在线扫描 + 短暂离线修复"两段，大卷的停机时间从小时级降到秒级。Linux 的 fsck 大多要求卸载，xfs/btrfs 则更依赖日志和在线 scrub。
 
 ## 用户态直接访问磁盘：DeviceIoControl
 

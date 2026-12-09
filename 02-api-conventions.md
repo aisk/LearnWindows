@@ -214,7 +214,7 @@ SDK 头文件里的 `_In_`、`_Out_` 等是 **SAL（Source-code Annotation Langu
 
 ### 4.2 结构体版本化：`cbSize` 放首字段
 
-许多结构体第一个字段是自身大小，**调用前必须设置**，函数据此判断调用者是按哪个 SDK 版本编译的（≈ Linux `clone3`/`openat2` 传结构体 + `size` 的思路）：`STARTUPINFOW si = { sizeof(si) };`（字段名 `cb`）、`PROCESSENTRY32W.dwSize`、`WNDCLASSEXW.cbSize`、`SHELLEXECUTEINFOW.cbSize`。忘记设置通常得到 `ERROR_INVALID_PARAMETER` 或类似错误。其它扩展机制：`Ex` 结构（`STARTUPINFOEX` 带 `PROC_THREAD_ATTRIBUTE_LIST`）、扩展参数数组（`VirtualAlloc2` 的 `MEM_EXTENDED_PARAMETER`）、`dwFlags` 预留位。
+许多结构体第一个字段是自身大小，**调用前必须设置**，函数据此判断调用者是按哪个 SDK 版本编译的（≈ Linux `clone3`/`openat2` 传结构体 + `size` 的思路）：`STARTUPINFOW si = { sizeof(si) };`（字段名 `cb`）、`PROCESSENTRY32W.dwSize`、`WNDCLASSEXW.cbSize`、`SHELLEXECUTEINFOW.cbSize`。忘记设置的后果因 API 而异：常见是 `ERROR_INVALID_PARAMETER`（`Process32FirstW` 则是 `ERROR_BAD_LENGTH`），有的 API 不校验、只会行为异常。其它扩展机制：`Ex` 结构（`STARTUPINFOEX` 带 `PROC_THREAD_ATTRIBUTE_LIST`）、扩展参数数组（`VirtualAlloc2` 的 `MEM_EXTENDED_PARAMETER`）、`dwFlags` 预留位。
 
 ### 4.3 常见参数套路
 
@@ -285,7 +285,7 @@ Linux 的规则几乎统一：libc 返回 -1 并设 `errno`，内核返回 `-Exx
 - 它是线程局部的（存在 TEB 的 `LastErrorValue`，≈ `errno` 的 TLS 实现），只有在函数**报告失败时**才有意义；成功的调用多数不会清零它。
 - 失败后**立刻**读取，中间任何 API（包括 `printf`）都可能覆盖它。
 - 少数函数在**成功时**也设置它：`CreateEventW`/`CreateMutexW`/`CreateFileMappingW` 打开已存在的命名对象时返回有效句柄且 `GetLastError() == ERROR_ALREADY_EXISTS`；`CreateFileW` 用 `OPEN_ALWAYS`/`CREATE_ALWAYS` 时同理。
-- 返回值本身可能合法为 0 的函数（`TlsGetValue`、`GetWindowLongPtrW`、`SetFilePointer`），要先 `SetLastError(0)` 再调用，返回 0 时检查 `GetLastError()`。
+- "失败值"本身也可能是合法结果的函数，要靠 `GetLastError()` 区分：`GetWindowLongPtrW` 返回 0 可能是真值，需先 `SetLastError(0)` 再调用；`TlsGetValue` 成功时会自己把 last error 清零；`SetFilePointer` 带 `lpDistanceToMoveHigh` 时返回的 `INVALID_SET_FILE_POINTER`（0xFFFFFFFF）可能是合法的低 32 位，要再看 `GetLastError() != NO_ERROR`（所以推荐 `SetFilePointerEx`）。
 - 调试器里 `!gle` 显示当前线程的最后错误（及最后 NTSTATUS），`!error <code>` 解码错误码；命令行 `net helpmsg 5`、`certutil -error 0x80070005` 也可解码。
 
 **HRESULT 布局**：bit 31 = S（1 失败），bit 28 = N（由 NTSTATUS 映射），bit 16–26 = facility，低 16 位 = code。`HRESULT_FROM_WIN32(5)` = `0x80070005`（facility 7 = `FACILITY_WIN32`），所以看到 `0x8007xxxx` 就取低 16 位查 Win32 错误码。`S_OK` = 0，**`S_FALSE` = 1 也是成功**（"成功但答案是否"，如 `CoInitializeEx` 在已初始化的线程上返回 `S_FALSE`，仍需配对 `CoUninitialize`），所以永远用 `SUCCEEDED`/`FAILED` 而不是 `hr == S_OK`。常见值：`E_FAIL` 0x80004005、`E_NOINTERFACE` 0x80004002、`E_NOTIMPL` 0x80004001、`E_INVALIDARG` 0x80070057、`E_OUTOFMEMORY` 0x8007000E、`E_ACCESSDENIED` 0x80070005。

@@ -12,13 +12,13 @@
 - **Shadow SSDT**：GUI 线程的 `KTHREAD` 指向 `KeServiceDescriptorTableShadow`，它比普通表多一张 win32k 服务表；syscall 号的 bit 12 选表（`NtUser*`/`NtGdi*` 编号在 `0x1000` 以上）。细节见 [架构](01-architecture.md) 的 syscall 一节。
 - **会话空间（session space）**：win32k 的数据结构（窗口、桌面堆、GDI 对象）放在每会话独立的内核地址范围里，不同会话的同一虚拟地址映射到不同物理页。所以 RDP 会话、Session 0 各有一套独立的窗口世界。
 - **csrss.exe**：仍然每会话一个；win32k 的若干系统线程（**raw input thread (RIT)**、desktop thread）以 csrss 为宿主进程运行（代码在内核，借 csrss 的进程上下文）。所以晃鼠标时会看到 csrss 有内核态 CPU 时间。
-- **dxgkrnl.sys + WDDM 驱动**：现代图形的实际路径；GDI 自 Vista（WDDM）起基本变成软件渲染到内存表面，再交给 DWM 合成。
+- **dxgkrnl.sys + WDDM 驱动**：现代图形的实际路径；GDI 自 Vista（WDDM）起基本变成软件渲染到内存表面，再交给 DWM 合成（Win7 恢复了少量 GDI 操作的硬件加速）。
 
 ### win32k 锁定（沙箱）
 
 既然 win32k 是巨大攻击面，浏览器渲染进程等沙箱干脆整个禁用它：
 
-- 进程缓解策略 `ProcessSystemCallDisablePolicy`（`PROCESS_MITIGATION_SYSTEM_CALL_DISABLE_POLICY.DisallowWin32kSystemCalls`），也可在 `CreateProcess` 时用 `PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY` 设置。开启后任何 win32k syscall 都失败——连 `user32.dll` 都不能正常加载初始化。Chrome/Edge 渲染进程、部分 Office/Defender 组件使用。
+- 进程缓解策略 `ProcessSystemCallDisablePolicy`（`PROCESS_MITIGATION_SYSTEM_CALL_DISABLE_POLICY.DisallowWin32kSystemCalls`），也可在 `CreateProcess` 时用 `PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY` 设置。开启后任何 win32k syscall 都失败——连 `user32.dll` 都不能正常加载初始化。Chrome/Edge/Firefox 的渲染（内容）进程等使用。
 - 另有基于过滤表的 "win32k syscall filtering"，只允许白名单内的 win32k 调用（用于部分 AppContainer 场景；细节未公开，以官方文档为准）。
 - Linux 类比：seccomp 掉"所有和图形相关的 syscall"——但 Linux 根本没有这类 syscall，GUI 协议走普通 socket。这正是两边架构差异的缩影。
 
@@ -190,18 +190,18 @@ int main(void)
     for (;;) {
         DWORD r = MsgWaitForMultipleObjectsEx(1, &g_stop, INFINITE,
                                               QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-        if (r == WAIT_OBJECT_0 && !stopping) {
-            stopping = TRUE;
-            DestroyWindow(g_hwnd);   /* WM_DESTROY -> PostQuitMessage */
-        } else if (r == WAIT_FAILED) {
-            break;
-        }
+        if (r == WAIT_FAILED) break;
 
-        MSG msg;
+        MSG msg;                     /* drain first: results posted before SetEvent */
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) goto done;
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+
+        if (r == WAIT_OBJECT_0 && !stopping) {
+            stopping = TRUE;
+            DestroyWindow(g_hwnd);   /* WM_DESTROY -> PostQuitMessage; next pass sees WM_QUIT */
         }
     }
 done:
@@ -212,7 +212,7 @@ done:
 }
 ```
 
-要点：`PostMessage` 是线程安全的、可以从任何线程调用，WndProc 只在主线程执行——这就是 Linux 上"`eventfd` + 回调派发到事件循环线程"的 Windows 原生版本。`g_stop` 是 manual-reset 事件，置位后会一直让等待立即返回，所以用 `stopping` 防止重复 `DestroyWindow`。
+要点：`PostMessage` 是线程安全的、可以从任何线程调用，WndProc 只在主线程执行——这就是 Linux 上"`eventfd` + 回调派发到事件循环线程"的 Windows 原生版本。`g_stop` 是 manual-reset 事件，置位后会一直让等待立即返回，所以用 `stopping` 防止重复 `DestroyWindow`。事件和消息同时就绪时返回值是 `WAIT_OBJECT_0`（句柄优先于消息），因此每轮先把消息取空再处理停止：worker 在 `SetEvent` 之前投递的结果都已入队，若先销毁窗口，这些发给已销毁 HWND 的消息会被丢弃。
 
 注意：托盘程序（`Shell_NotifyIcon`）需要接收 Explorer 重启时广播的 `RegisterWindowMessage(L"TaskbarCreated")`，以及 `WM_QUERYENDSESSION`/`WM_SETTINGCHANGE` 这类广播，这时应使用**隐藏的顶层窗口**而不是 message-only 窗口。
 

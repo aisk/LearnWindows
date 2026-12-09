@@ -74,6 +74,7 @@ C:\
 
 ```c
 #include <windows.h>
+#include <stdio.h>
 #include <shlobj.h>          // SHGetKnownFolderPath, KF_FLAG_*
 #include <knownfolders.h>    // FOLDERID_*
 #pragma comment(lib, "shell32.lib")
@@ -112,13 +113,13 @@ int wmain(void)
 | `%APPDATA%` / `%LOCALAPPDATA%` | `...\AppData\Roaming` / `...\AppData\Local` | |
 | `%TEMP%` / `%TMP%` | `%LOCALAPPDATA%\Temp` | |
 | `%PATH%` | 系统 PATH + 用户 PATH | 分隔符 `;` |
-| `%PATHEXT%` | `.COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC` | 命令解释器按此补全扩展名 |
+| `%PATHEXT%` | `.COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC`（较新的 Windows 11 末尾还有 `.CPL`） | 命令解释器按此补全扩展名 |
 | `%COMSPEC%` | `C:\Windows\system32\cmd.exe` | ≈ `$SHELL` |
 | `%PROCESSOR_ARCHITECTURE%` | `AMD64`；32 位进程里 `x86`（另有 `%PROCESSOR_ARCHITEW6432%`=`AMD64`） | 简陋的位数探测法 |
 
 ### PATH 与 PATHEXT 的真实语义
 
-- **PATHEXT 只被 shell 使用**（cmd、PowerShell、`ShellExecute`），`CreateProcess` 不看它：`CreateProcess` 只会在文件名无扩展名时补 `.exe`，所以不能 `CreateProcess("build")` 来跑 `build.cmd`——要显式调 `cmd.exe /c build.cmd`。≈ Linux 上 `execvp` 只认可执行位和 shebang，但 Windows 用**扩展名**决定"可执行性"，没有 x 位。
+- **PATHEXT 主要由 shell 使用**（cmd、PowerShell），`CreateProcess` 不看它：`CreateProcess` 只会在文件名无扩展名时补 `.exe`，所以不能 `CreateProcess("build")` 来跑 `build.cmd`——要显式调 `cmd.exe /c build.cmd`。≈ Linux 上 `execvp` 只认可执行位和 shebang，但 Windows 用**扩展名**决定"可执行性"，没有 x 位。
 - `CreateProcess` 在 `lpApplicationName == NULL` 时的搜索顺序：父进程 exe 所在目录 → **当前目录** → 32 位 System 目录（`System32`）→ 16 位 System 目录 → Windows 目录 → PATH。当前目录排在 PATH 前（cmd 也是）是常见的劫持点；cmd/`SearchPath` 可通过设置环境变量 `NoDefaultCurrentDirectoryInExePath` 关闭（以官方文档为准）。PowerShell 不搜当前目录（要 `.\x.exe`），更像 Unix。
 - **App Paths**（`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\<name>.exe`）让 Win+R / `ShellExecute` 找到不在 PATH 中的程序——`CreateProcess` 和 cmd 不认。
 - **执行别名**：Store/MSIX 应用在 `%LOCALAPPDATA%\Microsoft\WindowsApps` 放 `IO_REPARSE_TAG_APPEXECLINK` 类型的 0 字节"exe"（见 [文件系统与缓存](08-filesystem-cache.md)），这就是新装系统上敲 `python` 会跳出 Store 的原因。
@@ -137,7 +138,7 @@ flowchart LR
 
 - 进程环境块是启动时从父进程**复制**的（见 [进程与线程](04-process-thread.md)），这一点和 Linux 一致；区别是 Windows 有一个"全局默认环境"存在注册表里，登录时由 userenv/winlogon 组合成 Explorer 的环境。值类型常为 `REG_EXPAND_SZ`，内含 `%SystemRoot%` 之类引用，在组装时展开。
 - 进程的 `Path` = 系统 `Path` + `;` + 用户 `Path`（拼接，不是覆盖）。
-- 修改后只有**收到广播并主动重读的程序**（主要是 Explorer）会更新，所以"改了 PATH 要重开终端"；从旧终端里启动的子进程拿到的仍是旧值。服务进程的环境来自 services.exe，通常要重启服务甚至重启机器才生效。
+- 修改后只有**收到广播并主动重读的程序**（主要是 Explorer）会更新，所以"改了 PATH 要重开终端"；从旧终端里启动的子进程拿到的仍是旧值。服务进程的环境来自 services.exe，而 services.exe 自己的环境块不随广播更新，所以只重启服务往往不够，一般要重启机器才生效（以实测为准）。
 - `setx` 有把值截断到 1024 字符的历史坑；常见写法 `setx PATH "%PATH%;C:\x"` 更糟——`%PATH%` 在当前 shell 里已被展开成"系统 + 用户"的合并值，于是系统 PATH 被复制进用户 PATH，`%VAR%` 引用也丢了。改 PATH 优先用"系统属性 → 环境变量"对话框，或 PowerShell 先读 `[Environment]::GetEnvironmentVariable('Path', 'User')` 再写回同一作用域。
 
 用 C 修改用户变量并广播：
@@ -190,8 +191,8 @@ Windows 没有"一个包管理器 + 一种包格式"：系统组件走 CBS/WinSx
 
 ### MSI
 
-- 包内是一个 COM 结构化存储的数据库；`ProductCode`（GUID，标识一个产品版本）、`UpgradeCode`（产品家族，用于大版本升级时找到旧版）、`PackageCode`（标识这个 .msi 文件本身）。
-- 执行分两阶段：**immediate** 阶段计算要做的操作生成脚本，**deferred** 阶段（以 SYSTEM 运行）执行脚本；任何一步失败则执行**回滚脚本**恢复——这是 MSI 相对 setup.exe 最大的优点，≈ dpkg 的 unpack/configure 但更彻底。自定义动作（Custom Action，嵌入的 DLL/脚本）是破坏这些保证的常见源头。
+- 包内是一个 COM 结构化存储的数据库；`ProductCode`（GUID，标识一个产品；小版本更新可以不换，major upgrade 必须换）、`UpgradeCode`（产品家族，用于大版本升级时找到旧版）、`PackageCode`（标识这个 .msi 文件本身）。
+- 执行分两阶段：**immediate** 阶段计算要做的操作生成脚本，**deferred** 阶段执行脚本（per-machine 安装时由 msiserver 以 LocalSystem 执行；deferred 自定义动作默认仍模拟用户，要标 `NoImpersonate` 才以 SYSTEM 运行，且只能通过 `CustomActionData` 拿参数）；任何一步失败则执行**回滚脚本**恢复——这是 MSI 相对 setup.exe 最大的优点，≈ dpkg 的 unpack/configure 但更彻底。自定义动作（Custom Action，嵌入的 DLL/脚本）是破坏这些保证的常见源头。
 - 原始 .msi 被缓存在 `C:\Windows\Installer`（重命名为随机名），修复（`msiexec /f`）、卸载、打补丁（`.msp`）都依赖它——手动清理这个目录会导致软件无法卸载/更新。
 - 安装上下文：per-machine（`ALLUSERS=1`）或 per-user。
 
@@ -253,11 +254,11 @@ static void ListUninstall(REGSAM view)
   - 包内 `Registry.dat` 合并进 `HKLM\SOFTWARE` 的视图；
   - 应用对 `%APPDATA%` 等位置的写入被写时复制重定向到包的私有 `LocalCache`（具体规则随版本演进，以官方文档为准）；
   - 实现依赖文件系统 minifilter 和注册表虚拟化，和 Windows 容器用的技术同源（见 [虚拟化与容器](18-virtualization-containers.md)）。
-- ≈ Flatpak/Snap，但桌面应用默认没有真正的沙箱。工具：`Get-AppxPackage`、`Add-AppxPackage`、`Remove-AppxPackage`、`MakeAppx.exe`、`SignTool.exe`、MSIX Packaging Tool；App Installer（`.appinstaller` 文件支持自动更新）。Win11 也支持给未打包应用 "sparse package / package with external location" 只为获取身份。
+- ≈ Flatpak/Snap，但桌面应用默认没有真正的沙箱。工具：`Get-AppxPackage`、`Add-AppxPackage`、`Remove-AppxPackage`、`MakeAppx.exe`、`SignTool.exe`、MSIX Packaging Tool；App Installer（`.appinstaller` 文件支持自动更新）。Win10 2004 起（含 Win11）也支持给未打包应用 "sparse package / package with external location" 只为获取身份。
 
 ### winget、Chocolatey、Scoop
 
-- **winget**（Windows Package Manager，随 App Installer 分发，Win10 1809+ / Win11 自带）：社区仓库 `microsoft/winget-pkgs` 中是 YAML 清单，每个清单记录**厂商原始安装包的 URL + SHA256 + 静默参数**。winget 下载、校验、然后**运行厂商的 MSI/EXE/MSIX**——它是"apt 的前端"，但没有自己的包格式，也不掌握文件归属；"已安装"是靠匹配 ARP（Uninstall 键）和 AppX 包得出的。
+- **winget**（Windows Package Manager，随 App Installer 分发，支持 Win10 1809+；Win11 和较新的 Win10 默认就有）：社区仓库 `microsoft/winget-pkgs` 中是 YAML 清单，每个清单记录**厂商原始安装包的 URL + SHA256 + 静默参数**。winget 下载、校验、然后**运行厂商的 MSI/EXE/MSIX**——它是"apt 的前端"，但没有自己的包格式，也不掌握文件归属；"已安装"是靠匹配 ARP（Uninstall 键）和 AppX 包得出的。
   - `winget search/install/upgrade --all/uninstall/list`，`winget export`/`import`（≈ `dpkg --get-selections`），`winget configure`（基于 DSC 的声明式配置）。还有 `msstore` 源。
 - **Chocolatey**：NuGet 包 + PowerShell 安装脚本，通常需管理员，装在 `C:\ProgramData\chocolatey`，用 shim exe 放进 PATH。
 - **Scoop**：用户级、无需管理员，装到 `~\scoop\apps\<app>\<version>`，`current` 是指向当前版本的 junction，shim 进 `~\scoop\shims`；JSON 清单放在 git "bucket" 中——最接近 Homebrew / `~/.local` 风格。
@@ -285,7 +286,7 @@ static void ListUninstall(REGSAM view)
 | 编译器运行时 | libgcc_s | `vcruntime140.dll`（异常、`memcpy` 等编译器支持） |
 | C++ 标准库 | libstdc++.so.6 | `msvcp140.dll`（及 `msvcp140_1/_2` 等） |
 | 分发 | 发行版包管理器 | **VC++ Redistributable**（`vc_redist.x64.exe`），装到 System32；或 app-local 拷贝；或 `/MT` 静态链接 |
-| 版本兼容 | 符号版本（`GLIBC_2.34`），向后兼容；要支持老系统就在老系统上构建 | VS2015–2022 共用 v14 ABI，一个 redist 覆盖全部；要求**已安装的 redist 不低于构建所用工具集**。老系统兼容性由 `_WIN32_WINNT`/调用的 API 决定，与 CRT 无关 |
+| 版本兼容 | 符号版本（`GLIBC_2.34`），向后兼容；要支持老系统就在老系统上构建 | VS2015 起（到 VS2022，以及 VS2026，以官方文档为准）共用 v14 ABI，装最新的一个 redist 即可覆盖；要求**已安装的 redist 不低于构建所用工具集**。老系统兼容性由 `_WIN32_WINNT`/调用的 API 决定，与 CRT 无关 |
 | 一个进程多份 | 几乎总是一份 glibc | 可能同时存在多个 CRT（`msvcrt.dll`、旧 `msvcr100.dll`、UCRT、静态 CRT 各一份）：跨 DLL 边界 `malloc`/`free`、传 `FILE*`、传 `std::string` 都是 bug |
 
 实践规则：

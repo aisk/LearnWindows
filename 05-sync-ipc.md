@@ -30,7 +30,7 @@ Linux 的同步原语几乎都建在 futex 之上，IPC 则统一成"fd + poll"�
 
 ### Interlocked 与内存模型
 
-`InterlockedIncrement`、`InterlockedCompareExchange(64/128/Pointer)`、`InterlockedExchangeAdd` 等是编译器内建函数（`_InterlockedXxx`），在 x64 上编译成 `lock` 前缀指令，带完整屏障。有 `Acquire`/`Release`/`NoFence` 变体（ARM64 上有意义）。`MemoryBarrier()`、`_ReadWriteBarrier()`（仅编译器屏障）。MSVC 的 `volatile` 在 x86/x64 默认有 acquire/release 语义（`/volatile:ms`），ARM64 上默认 `/volatile:iso`——别依赖它，用 `std::atomic`。（ARM64 内存模型详见 [多架构](17-architectures.md#内存模型从-x86-tso-到-arm-弱序)）
+`InterlockedIncrement`、`InterlockedCompareExchange(64/128/Pointer)`、`InterlockedExchangeAdd` 等是编译器内建函数（`_InterlockedXxx`），在 x64 上编译成 `lock` 前缀指令，带完整屏障。有 `Acquire`/`Release`/`NoFence` 变体（ARM64 上有意义）。`MemoryBarrier()`、`_ReadWriteBarrier()`（仅编译器屏障）。MSVC 的 `volatile` 在 x86/x64 默认有 acquire/release 语义（`/volatile:ms`），ARM64 上默认 `/volatile:iso`（ARM64EC 例外，仍默认 `ms`）——别依赖它，用 `std::atomic`。（ARM64 内存模型详见 [多架构](17-architectures.md#内存模型从-x86-tso-到-arm-弱序)）
 
 `SLIST_HEADER` + `InterlockedPushEntrySList`/`InterlockedPopEntrySList`：内核也在用的无锁 LIFO 单链表（内置 ABA 计数），Linux 内核的 `llist` 近似。
 

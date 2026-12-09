@@ -7,11 +7,11 @@ Linux 的终端栈是"内核 tty 层 + line discipline + pty 主从端 + 用户�
 | 时期 | 控制台窗口由谁实现 | 客户端如何通信 | 控制台句柄性质 |
 |---|---|---|---|
 | NT 3.1 – Vista | `csrss.exe`（Win32 子系统进程）里的控制台代码 | LPC/ALPC 调到 csrss | **伪句柄**：不是内核对象句柄，值的低两位为 `11`（3、7、11…），kernel32 识别后转成 csrss 调用 |
-| Windows 7 | 每个控制台一个 `conhost.exe`，仍由 csrss 拉起（父进程看起来是 csrss） | 仍经 csrss 中转 ALPC | 仍是伪句柄 |
+| Windows 7 | 每个控制台一个 `conhost.exe`，仍由 csrss 拉起（父进程看起来是 csrss） | ALPC，csrss 仍参与转发（如键盘输入经 csrss → conhost → 客户端） | 仍是伪句柄 |
 | Windows 8 起 | `conhost.exe` 由**控制台驱动 `condrv.sys`** 协助创建，表现为控制台进程的子进程 | 客户端对 `\Device\ConDrv` 发 read/write/IOCTL，conhost 作为服务端从同一设备取请求 | **真正的内核文件句柄**（`File` 类型对象） |
 | Windows 10 1809 起 | 另有 ConPTY：conhost 以无窗口模式运行，把屏幕变化翻译成 VT 序列写进管道 | 同上（客户端无感） | 同上 |
 
-Windows 8 的改动意义很大：控制台句柄变成普通文件句柄后，`DuplicateHandle`、继承、`GetFileType`、`WaitForSingleObject(hConIn)` 都按正常对象语义工作，`CONIN$` / `CONOUT$` 只是对象管理器里指向 `\Device\ConDrv\CurrentIn` / `CurrentOut` 的符号链接（可用 Sysinternals WinObj 或 `symlinks` 工具看到）。键盘输入也不必再"win32k → csrss → ALPC → 客户端"绕一圈。
+Windows 8 的改动意义很大：控制台句柄变成普通文件句柄后，`DuplicateHandle`、继承、`GetFileType`、`WaitForSingleObject(hConIn)` 都按正常对象语义工作（此前靠 kernel32 对伪句柄逐个特判），`CONIN$` / `CONOUT$` 只是对象管理器里指向 `\Device\ConDrv\CurrentIn` / `CurrentOut` 的符号链接（可用 Sysinternals WinObj 或 `QueryDosDevice` 看到）。键盘输入也不必再"win32k → csrss → ALPC → 客户端"绕一圈。
 
 `conhost.exe` 只是个壳，主要逻辑在 `ConhostV2.dll`（旧版还有 `ConhostV1.dll`，"使用旧版控制台"选项即切回 V1；以实际系统为准）。conhost 的源码已随 Windows Terminal 仓库（microsoft/terminal）开源，名为 **OpenConsole**。
 
@@ -69,7 +69,7 @@ SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);        // parent's end must NO
 
 STARTUPINFOW si = { sizeof si };
 si.dwFlags    = STARTF_USESTDHANDLES;
-si.hStdInput  = GetStdHandle(STD_INPUT_HANDLE);
+si.hStdInput  = NULL;                                     // no stdin; parent's console handle would be invalid in the child's new console
 si.hStdOutput = wr;
 si.hStdError  = wr;
 PROCESS_INFORMATION pi;
@@ -106,7 +106,7 @@ BOOL isConsole = GetConsoleMode(h, &mode);   // succeeds only for console handle
 | 编码问题 | 无（宽字符直达） | 写：输出字节按 `GetConsoleOutputCP()` 解码；读：输入按 `GetConsoleCP()` 编码 |
 | 额外能力 | `CONSOLE_READCONSOLE_CONTROL`（cmd 用它做 Tab 补全的"提前返回"） | 无 |
 
-所以一个"正确打印 Unicode"的程序要分两条路：`GetConsoleMode` 成功则 `WriteConsoleW`，否则把 UTF-16 转成 UTF-8（或约定的编码）用 `WriteFile` 写。Python 3.6+、Rust 标准库、.NET 都是这么做的。
+所以一个"正确打印 Unicode"的程序要分两条路：`GetConsoleMode` 成功则 `WriteConsoleW`，否则把 UTF-16 转成 UTF-8（或约定的编码）用 `WriteFile` 写。Python 3.6+（PEP 528）、Rust 标准库都是这么做的。
 
 ### 代码页与 UTF-8
 
@@ -223,7 +223,7 @@ HRESULT SpawnInPty(PWSTR cmdline, COORD size, HPCON *phpc,
     HRESULT hr = CreatePseudoConsole(size, inRead, outWrite, 0, phpc);
     CloseHandle(inRead);            // conhost has its own copies now
     CloseHandle(outWrite);
-    if (FAILED(hr)) return hr;
+    if (FAILED(hr)) { CloseHandle(inWrite); CloseHandle(outRead); return hr; }
 
     STARTUPINFOEXW si = { 0 };
     si.StartupInfo.cb = sizeof si;
@@ -246,7 +246,8 @@ HRESULT SpawnInPty(PWSTR cmdline, COORD size, HPCON *phpc,
     return S_OK;
 }
 // Later: ResizePseudoConsole(hpc, newSize) on window resize;
-//        ClosePseudoConsole(hpc) when done, then drain/close fromPty.
+//        ClosePseudoConsole(hpc) while a reader thread keeps draining fromPty,
+//        then close toPty/fromPty and the pi handles.
 ```
 
 使用注意：
@@ -268,8 +269,8 @@ flowchart TB
 ```
 
 - Windows Terminal 自带 `OpenConsole.exe`（与系统 `conhost.exe` 同源但版本更新），这样新的 ConPTY 修复不必等系统更新。
-- **默认终端**（Windows 11 22H2 起可设为 Windows Terminal）：系统 conhost 启动后发现策略指向 WT，就通过 COM 把这个控制台会话"交接"给 WT，自己转为 headless。所以在 Win11 上双击一个 CUI 程序，看到的窗口可能是 WT 而不是 conhost。
-- VS Code 集成终端（node-pty）、Alacritty/WezTerm 的 Windows 版、新版 mintty 都走 ConPTY。
+- **默认终端**（Windows 11 22H2 起可设为 Windows Terminal）：系统 conhost 启动后发现设置指向 WT，就通过 COM 把这个控制台会话"交接"出去，由 WT 包内的 OpenConsole 以 ConPTY 方式接手服务端、WT 负责显示（细节以 microsoft/terminal 文档为准）。所以在 Win11 上双击一个 CUI 程序，看到的窗口可能是 WT 而不是 conhost。
+- VS Code 集成终端（node-pty）、Alacritty/WezTerm 的 Windows 版都走 ConPTY；Cygwin 3.1+/MSYS2 的 pty（mintty 底下）也可启用 ConPTY 支持。
 - WSL 中的 Linux 进程有自己真正的 pty（在 WSL 内核或 WSL1 的 lxcore 中）；`wsl.exe` 在 Windows 一侧只是个控制台程序，负责把 VT 字节在 ConPTY 和 Linux pty 之间转发。
 
 ## Ctrl+C / Ctrl+Break 的传播
@@ -311,7 +312,7 @@ Windows：
 
 Windows 自带 OpenSSH（可选功能，`sshd` 服务）。交互会话时 sshd 为每个会话创建 ConPTY，把网络上收到的字节写入伪控制台输入、把 VT 输出发回客户端，相当于 Linux sshd 的 `openpty` 流程；在没有 ConPTY 的旧系统上使用自带的 `ssh-shellhost.exe` 模拟（细节以 Win32-OpenSSH 项目文档为准）。
 
-- 默认 shell 是 `cmd.exe`，可通过注册表 `HKLM\SOFTWARE\OpenSSH` 下的 `DefaultShell` 改成 `pwsh.exe`。
+- 默认 shell 是 `cmd.exe`，可通过注册表 `HKLM\SOFTWARE\OpenSSH` 下的 `DefaultShell` 改成 `pwsh.exe`（填完整路径）。
 - 客户端发来的窗口大小变化（`window-change` 请求）对应 `ResizePseudoConsole`。
 - 非交互的 `ssh host cmd` 不分配 pty 时，子进程的标准句柄是管道——此时 `GetConsoleMode` 失败，程序会进入"被重定向"分支。
 
@@ -349,7 +350,7 @@ Windows 自带 OpenSSH（可选功能，`sshd` 服务）。交互会话时 sshd 
 ## 延伸阅读
 
 - Windows Internals 7th Part 1, Ch.2 System architecture（Console window host 一节：csrss → conhost → ConDrv 的演进）；Ch.3 Processes and jobs（控制台进程与 conhost 在作业中的关系）
-- Windows 10 System Programming Part 1, Ch.2 Objects and Handles（`CONIN$`/`CONOUT$` 等指向 `\Device\ConDrv` 的符号链接）；Ch.3 Processes（`CreateProcess` 标志、`STARTUPINFO`、句柄继承）
+- Windows 10 System Programming Part 1, Ch.11 File and Device I/O（`QueryDosDevice` 查看 `CONIN$`/`CONOUT$` 等指向 `\Device\ConDrv` 的符号链接）；Ch.3 Processes（`CreateProcess` 标志、`STARTUPINFO`、句柄继承）
 - Microsoft Learn："Consoles"文档集（Console API 参考、"Classic Console API vs Virtual Terminal"、"Console Virtual Terminal Sequences"、"Creating a Pseudoconsole session"、`GenerateConsoleCtrlEvent`、`SetConsoleCtrlHandler`）
 - Windows Command Line 博客的 ConPTY 系列文章（Rich Turner 等，2018）
 - microsoft/terminal（Windows Terminal + OpenConsole 源码）；PowerShell/Win32-OpenSSH 项目文档

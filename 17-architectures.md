@@ -102,7 +102,7 @@ flowchart TB
 | `HKLM\SYSTEM`、`HKCU\Software`（Classes 以外）等 | 不重定向，共享 |
 
 - 显式选择视图：`RegOpenKeyExW`/`RegCreateKeyExW`/`RegDeleteKeyExW` 的 `samDesired` 加 `KEY_WOW64_64KEY` 或 `KEY_WOW64_32KEY`（两者互斥）。64 位程序要读 32 位软件写的配置，也得用 `KEY_WOW64_32KEY`。
-- Vista 之前还有**注册表反射**（在两个视图间自动同步部分键），Windows 7 起已移除。
+- 早期 64 位 Windows（XP x64 到 Vista / Server 2008）还有**注册表反射**（在两个视图间自动同步部分键），Windows 7 / Server 2008 R2 起已移除。
 - `reg.exe query ... /reg:64`、PowerShell 的 `[Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')` 可在命令行选择视图。
 - ARM64 上 ARM32 进程的对应键名是 `WowAA32Node`。
 
@@ -207,7 +207,7 @@ Windows ARM64 ABI 以 AAPCS64 为基础，但在几个关键点上改了规则�
 | x8 | 间接返回值地址（大结构体返回） | 相同 |
 | x16/x17 | IP0/IP1，链接器 veneer 和 `__chkstk` 会用到 | 相同（PLT 也用） |
 | 参数寄存器 | x0–x7、v0–v7 | 相同 |
-| **varargs** | `va_list` 就是 `char*`。**可变参数部分的浮点值经整数寄存器 x0–x7 和栈传递**，不放进 v 寄存器，便于 `va_arg` 线性遍历 | `va_list` 是一个结构体（含 `__gr_top`/`__vr_top` 等），浮点可变参数放在 v0–v7 |
+| **varargs** | `va_list` 就是 `char*`。可变参数函数**完全不用** SIMD/浮点寄存器（MS 文档的规则针对整个函数，固定参数也一样）：浮点值和 HFA 都按整数规则经 x0–x7 和栈传递，便于 `va_arg` 线性遍历 | `va_list` 是一个结构体（含 `__gr_top`/`__vr_top` 等），浮点可变参数放在 v0–v7 |
 | 栈对齐 | 16 字节 | 16 字节 |
 | red zone | 按 MS 文档，SP 以下 16 字节留给分析/动态打补丁使用，异常和中断不会覆盖它；普通代码**不能**把它当暂存区（以官方文档为准） | AAPCS64 没有 red zone，Linux arm64 也不提供（macOS arm64 有 128 字节） |
 | 栈探测 | 分配超过一页时，prolog 调用 `__chkstk`（在 **x15** 里传 "字节数/16"）逐页触碰 guard page | 不靠 guard page 自动扩栈；GCC 的 `-fstack-clash-protection` 只做探测 |
@@ -229,8 +229,8 @@ x86/x64 是 TSO，只有 store→load 可能被重排。ARM64 是**弱序**模�
 
 | 开关 | 语义 | 默认 |
 |---|---|---|
-| `/volatile:ms` | volatile 读 = acquire，volatile 写 = release（编译器会插屏障） | x86/x64 的默认值 |
-| `/volatile:iso` | 只保证不被编译器优化掉，**不带任何硬件顺序** | **ARM/ARM64 的默认值** |
+| `/volatile:ms` | volatile 读 = acquire，volatile 写 = release（编译器会插屏障） | x86/x64 的默认值，**ARM64EC 也是**（为了与 x64 代码语义一致） |
+| `/volatile:iso` | 只保证不被编译器优化掉，**不带任何硬件顺序** | **ARM/ARM64（ARM64EC 除外）的默认值** |
 
 x86 上很多老代码靠 `volatile` 做 "flag + 数据" 的发布，在 ARM64 上会直接失效。临时可以加 `/volatile:ms` 挽救，但这会让所有 volatile 访问都带上屏障，影响性能。正确做法是改用 C++ `std::atomic`、C11 `<stdatomic.h>`（MSVC 从 VS 2022 17.5 起作为实验特性提供，以官方文档为准），或者下面的 Win32 helper。（[同步与 IPC](05-sync-ipc.md) 已简单提过这一点。）
 
@@ -238,7 +238,7 @@ x86 上很多老代码靠 `volatile` 做 "flag + 数据" 的发布，在 ARM64 �
 
 | 语义 | Windows（用户态/内核态） | Linux 内核 | C11/C++ |
 |---|---|---|---|
-| 全屏障 RMW | `InterlockedIncrement`、`InterlockedCompareExchange`…（ARM64 上前后都带 `dmb ish`） | `atomic_inc_return()`、`cmpxchg()`（fully ordered） | `memory_order_seq_cst` |
+| 全屏障 RMW | `InterlockedIncrement`、`InterlockedCompareExchange`…（ARM64 上是完整屏障语义，生成代码通常带 `dmb ish`） | `atomic_inc_return()`、`cmpxchg()`（fully ordered） | `memory_order_seq_cst` |
 | acquire / release RMW | `InterlockedIncrementAcquire`/`...Release`，或者编译器内建 `_InterlockedIncrement_acq`/`_rel` | `atomic_*_acquire`/`_release` | `memory_order_acquire/release` |
 | 无屏障 RMW | `InterlockedIncrementNoFence`、`_InterlockedIncrement_nf` | `atomic_*_relaxed` | `memory_order_relaxed` |
 | acquire 读 / release 写 | `ReadAcquire`、`WriteRelease`（还有 `ReadNoFence`/`WriteNoFence`，以及 64 位和指针版本，定义在 `winnt.h`） | `smp_load_acquire`、`smp_store_release` | `atomic_load_explicit(..., acquire)` |
@@ -258,12 +258,12 @@ static LONG g_ready;          // published flag
 void Producer(void)
 {
     g_payload = 42;                      // plain store
-    WriteRelease(&g_ready, 1);           // stlr: payload visible before flag
+    WriteRelease(&g_ready, 1);           // release store (stlr in recent SDKs): payload visible before flag
 }
 
 int Consumer(void)
 {
-    while (ReadAcquire(&g_ready) == 0)   // ldar: later loads stay after this
+    while (ReadAcquire(&g_ready) == 0)   // acquire load (ldar): later loads stay after this
         YieldProcessor();                // 'yield' hint on ARM64
     return g_payload;                    // guaranteed to see 42
 }
@@ -285,7 +285,7 @@ x86 的 I-cache 和 D-cache 对自修改代码是一致的。ARM64 **不是**：
 |---|---|---|
 | ARM64 原生 | 直接执行 | `System32`（Win11 上系统 DLL 多为 ARM64X，见下） |
 | ARM32（Thumb-2） | WOW64 + `wowarmhw.dll`，硬件直接执行 AArch32 | `SysArm32`（Win11 24H2 起已移除 ARM32 支持，以官方说明为准） |
-| x86 32 位 | WOW64 + `xtajit.dll` JIT 翻译，翻译结果由 XtaCache 服务持久缓存 | `SysWOW64`；Win10 ARM 上另有 `SyChpe32` |
+| x86 32 位 | WOW64 + `xtajit.dll` JIT 翻译，翻译结果由 XtaCache 服务持久缓存 | `SysWOW64`；另有存放 CHPE DLL 的 `SyChpe32`（Win10 on ARM 引入） |
 | x64 | **不是 WOW64**：Windows 11 起在原生 64 位进程里做 x64→ARM64 动态翻译（24H2 起官方称该仿真器为 Prism） | 使用 `System32` 中 ARM64X 二进制的 ARM64EC 部分 |
 
 - **CHPE**（Compiled Hybrid PE）：Win10 on ARM 为加速 x86 仿真，把一部分 32 位系统 DLL 预编译成"x86 外壳 + ARM64 内部代码"的混合 PE，放在 `SyChpe32`。仿真器遇到 CHPE 页面直接原生执行。
