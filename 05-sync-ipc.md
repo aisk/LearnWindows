@@ -404,7 +404,7 @@ Winsock 支持 `AF_UNIX` + `SOCK_STREAM`（头文件 `afunix.h`，`struct sockad
 
 ### RPC、COM 与其它
 
-- **MS-RPC**：IDL 描述接口，MIDL 生成 stub，传输可选 `ncalrpc`（本地，走 ALPC）、`ncacn_np`（命名管道）、`ncacn_ip_tcp`。Windows 服务对外几乎都是 RPC 接口。详见 [11-com-rpc-wmi.md](16-com-rpc-wmi.md)。
+- **MS-RPC**：IDL 描述接口，MIDL 生成 stub，传输可选 `ncalrpc`（本地，走 ALPC）、`ncacn_np`（命名管道）、`ncacn_ip_tcp`。Windows 服务对外几乎都是 RPC 接口。详见 [16-com-rpc-wmi.md](16-com-rpc-wmi.md)。
 - **COM 进程外服务器**：建立在 RPC 之上（DCOM/ORPC）。
 - **原子表（Atom table）**：系统维护的"字符串 ↔ 16 位整数"表。全局原子表（`GlobalAddAtom`，属于窗口站）可在进程间共享短字符串；本地原子表（`AddAtom`）在进程内。`RegisterWindowMessage`、`RegisterClipboardFormat`、窗口类名也用原子实现，但用的是 win32k 的会话级 user atom table，与全局原子表不是同一张。字符串原子数量有限（0xC000–0xFFFF，约 16K 个），泄漏会耗尽导致 `RegisterClassEx` 等失败。Job UI 限制可隔离全局原子。
 - **DDE**：远古遗留，不要用。
