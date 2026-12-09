@@ -1,4 +1,4 @@
-# 11 COM / RPC / WMI
+# 16 COM / RPC / WMI
 
 Linux 上的“组件化 + 进程间对象调用 + 系统管理接口”分散在 D-Bus、gRPC、`.so`、`/proc`/`/sys`、udev 里；Windows 把它们统一压在一条栈上：**MS-RPC → COM/DCOM → WMI**（以及 COM 的现代化版本 WinRT）。不懂 COM，你几乎读不懂任何 Windows 管理/Shell/多媒体/DirectX 代码。
 
@@ -8,7 +8,7 @@ flowchart TB
     WMI["WMI: winmgmt + wmiprvse.exe<br/>管理层：CIM 对象模型 + WQL"]
     COM["COM / DCOM: combase.dll, RPCSS, DcomLaunch<br/>对象模型：接口、引用计数、apartment、激活"]
     RPC["MS-RPC: rpcrt4.dll<br/>NDR 编组、端点映射"]
-    Trans["传输层：ALPC / named pipe / TCP / HTTP<br/>ALPC 见 04-sync-ipc.md"]
+    Trans["传输层：ALPC / named pipe / TCP / HTTP<br/>ALPC 见 05 章"]
     Client -->|"COM: IWbemServices ..."| WMI
     WMI --> COM
     COM --> RPC
@@ -138,7 +138,7 @@ CoCreateInstance(CLSID, NULL, CLSCTX_xxx, IID, &p)
     + cf->CreateInstance(NULL, IID, &p)
 ```
 
-注册表（`HKCR` 是 `HKLM\Software\Classes` 与 `HKCU\Software\Classes` 的合并视图，见 [对象/句柄/注册表](02-objects-handles-registry.md)）：
+注册表（`HKCR` 是 `HKLM\Software\Classes` 与 `HKCU\Software\Classes` 的合并视图，见 [对象/句柄/注册表](03-objects-handles-registry.md)）：
 
 ```
 HKCR\CLSID\{clsid}\
@@ -458,5 +458,5 @@ Register-CimIndicationEvent -ClassName Win32_ProcessStartTrace -Action { $Event.
 - Windows Internals 7th Part 2, Ch.10 “Management, diagnostics, and tracing” — WMI architecture, providers, CIM/MOF, namespaces, class association, WMI implementation (Wmiprvse), WMI security
 - Windows Internals 7th Part 2, Ch.8 “System mechanisms” — ALPC（RPC 的本地传输）
 - Windows Internals 7th Part 1, Ch.3 — DcomLaunch、job 对象（wmiprvse 受其限制）
-- 同系列：[对象/句柄/注册表](02-objects-handles-registry.md)、[同步与 IPC（ALPC）](04-sync-ipc.md)、[安全（token、impersonation）](09-security.md)、[系统机制（服务、ETW）](10-system-mechanisms.md)
+- 同系列：[对象/句柄/注册表](03-objects-handles-registry.md)、[同步与 IPC（ALPC）](05-sync-ipc.md)、[安全（token、impersonation）](11-security.md)、[服务、日志与诊断（服务、ETW）](13-services-diagnostics.md)
 - Don Box, *Essential COM*（COM 原理经典）；Microsoft Learn: “COM Fundamentals”、“WMI Reference”、“C++/WinRT”

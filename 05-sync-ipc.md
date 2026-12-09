@@ -1,4 +1,4 @@
-# 04 同步与 IPC
+# 05 同步与 IPC
 
 Linux 的同步原语几乎都建在 futex 之上，IPC 则统一成"fd + poll"。Windows 分成两层：进程内的用户态轻量锁，和"一切皆可等待"的内核分派器对象（dispatcher objects）；IPC 则种类繁多，最终大多落到命名管道、共享内存和 ALPC 上。
 
@@ -17,20 +17,20 @@ Linux 的同步原语几乎都建在 futex 之上，IPC 则统一成"fd + poll"�
 | `sem_open` / SysV sem | Semaphore 对象 | 跨进程按名字共享 |
 | 健壮互斥量（`PTHREAD_MUTEX_ROBUST`） | Mutex 对象（内核） | 持有者死亡 → `WAIT_ABANDONED` |
 | `timerfd` | Waitable Timer | 可 APC 回调 |
-| `poll`/`epoll` 等待一组 fd | `WaitForMultipleObjects` | 最多 64 个；I/O 扩展性靠 IOCP（[06](06-io.md)） |
+| `poll`/`epoll` 等待一组 fd | `WaitForMultipleObjects` | 最多 64 个；I/O 扩展性靠 IOCP（[07](07-io.md)） |
 | `pidfd` / `waitpid` | 进程句柄本身可等待 | |
 | `pipe()` / FIFO | 匿名管道 / 命名管道 | 命名管道是全双工、可消息模式、可跨网络 |
 | Unix domain socket | 命名管道、ALPC、AF_UNIX（Win10 1803+） | AF_UNIX 无 fd 传递 |
 | `shm_open` + `mmap` | `CreateFileMapping` + `MapViewOfFile` | 无持久性、无 `ftruncate` |
 | `SCM_RIGHTS` 传 fd | `DuplicateHandle` 到目标进程 | 需要目标进程句柄 |
-| D-Bus / binder | ALPC + RPC / COM | 见 [11](11-com-rpc-wmi.md) |
-| 信号 | APC / 控制台事件 | 见 [03](03-process-thread.md) |
+| D-Bus / binder | ALPC + RPC / COM | 见 [16](16-com-rpc-wmi.md) |
+| 信号 | APC / 控制台事件 | 见 [04](04-process-thread.md) |
 
 ## 进程内同步（用户态为主，不进内核除非竞争）
 
 ### Interlocked 与内存模型
 
-`InterlockedIncrement`、`InterlockedCompareExchange(64/128/Pointer)`、`InterlockedExchangeAdd` 等是编译器内建函数（`_InterlockedXxx`），在 x64 上编译成 `lock` 前缀指令，带完整屏障。有 `Acquire`/`Release`/`NoFence` 变体（ARM64 上有意义）。`MemoryBarrier()`、`_ReadWriteBarrier()`（仅编译器屏障）。MSVC 的 `volatile` 在 x86/x64 默认有 acquire/release 语义（`/volatile:ms`），ARM64 上默认 `/volatile:iso`——别依赖它，用 `std::atomic`。
+`InterlockedIncrement`、`InterlockedCompareExchange(64/128/Pointer)`、`InterlockedExchangeAdd` 等是编译器内建函数（`_InterlockedXxx`），在 x64 上编译成 `lock` 前缀指令，带完整屏障。有 `Acquire`/`Release`/`NoFence` 变体（ARM64 上有意义）。`MemoryBarrier()`、`_ReadWriteBarrier()`（仅编译器屏障）。MSVC 的 `volatile` 在 x86/x64 默认有 acquire/release 语义（`/volatile:ms`），ARM64 上默认 `/volatile:iso`——别依赖它，用 `std::atomic`。（ARM64 内存模型详见 [多架构](17-architectures.md#内存模型从-x86-tso-到-arm-弱序)）
 
 `SLIST_HEADER` + `InterlockedPushEntrySList`/`InterlockedPopEntrySList`：内核也在用的无锁 LIFO 单链表（内置 ABA 计数），Linux 内核的 `llist` 近似。
 
@@ -204,17 +204,17 @@ case WAIT_OBJECT_0 + 2: /* tick */ break;
 - 上限 `MAXIMUM_WAIT_OBJECTS = 64`（API 层定义的上限；线程自带的内建等待块只有 4 个，等更多对象时内核另行分配等待块数组）。突破方式：
   - 多个线程各等 64 个（老办法）；
   - 线程池等待：`CreateThreadpoolWait` + `SetThreadpoolWait`（或旧的 `RegisterWaitForSingleObject`）。Win8 起线程池内部用"wait completion packet"把对象 signaled 转成 IOCP 包（`NtCreateWaitCompletionPacket`/`NtAssociateWaitCompletionPacket`，未文档化），不再需要每 64 个对象一个等待线程；
-  - 对 I/O 根本不该用"等句柄"，而应该用 IOCP，见 [I/O 模型](06-io.md)。
+  - 对 I/O 根本不该用"等句柄"，而应该用 IOCP，见 [I/O 模型](07-io.md)。
 - GUI 线程必须同时处理窗口消息：`MsgWaitForMultipleObjectsEx(n, hs, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE | MWMO_ALERTABLE)`，返回 `WAIT_OBJECT_0 + n` 表示消息队列有消息。不要在 GUI/STA 线程里裸调 `WaitForSingleObject(INFINITE)`，会让窗口无响应或让 COM 调用死锁。完整示例见 [GUI 子系统](15-gui-win32k.md)。
 - `SignalObjectAndWait(hToSignal, hToWait, ...)`：原子地释放一个、等待另一个（类似 CV 的语义，用内核对象实现）。
 
 ### 等待的内部实现（简）
 
-线程等待时，内核为每个对象挂一个 `KWAIT_BLOCK` 到对象的等待链表，线程进入 `Waiting` 状态；对象 signaled 时内核按等待类型（any/all）满足等待者，并给被唤醒线程一个小的优先级提升（见 [03](03-process-thread.md)）。WinDbg：`!thread` 显示线程在等什么对象，`!object`、`dt nt!_DISPATCHER_HEADER`；用户态可用 Process Explorer 线程栈 + 句柄视图，或 `Wait Chain Traversal`（任务管理器"分析等待链"）检测死锁。
+线程等待时，内核为每个对象挂一个 `KWAIT_BLOCK` 到对象的等待链表，线程进入 `Waiting` 状态；对象 signaled 时内核按等待类型（any/all）满足等待者，并给被唤醒线程一个小的优先级提升（见 [04](04-process-thread.md)）。WinDbg：`!thread` 显示线程在等什么对象，`!object`、`dt nt!_DISPATCHER_HEADER`；用户态可用 Process Explorer 线程栈 + 句柄视图，或 `Wait Chain Traversal`（任务管理器"分析等待链"）检测死锁。
 
 ## 跨进程共享对象：名字、继承、复制
 
-内核对象有三种方式在进程之间共享（与 [对象与句柄](02-objects-handles-registry.md) 呼应）：
+内核对象有三种方式在进程之间共享（与 [对象与句柄](03-objects-handles-registry.md) 呼应）：
 
 1. **按名字**：`CreateEventW(NULL, FALSE, FALSE, L"Local\\MyApp.Ready")`。已存在时返回现有对象的句柄，`GetLastError() == ERROR_ALREADY_EXISTS`；`OpenEventW` 只打开不创建。名字位于对象管理器命名空间：`Local\` → `\Sessions\<n>\BaseNamedObjects`（默认），`Global\` → `\BaseNamedObjects`（跨会话，例如服务与用户程序通信；在会话 0 之外创建全局 section 需 `SeCreateGlobalPrivilege`）。AppContainer 进程有各自的 `\Sessions\<n>\AppContainerNamedObjects\<SID>`。
    - 风险：**名字抢占（squatting）**——恶意进程先用宽松 DACL 创建同名对象。对策：设置严格的安全描述符；或用**私有命名空间**（`CreateBoundaryDescriptor` + `AddSIDToBoundaryDescriptor` + `CreatePrivateNamespace`/`OpenPrivateNamespace`），其名字前缀只有满足边界条件的进程能打开。
@@ -244,7 +244,7 @@ if (ev) { SetEvent(ev); CloseHandle(ev); }
 
 ### 管道：匿名管道与命名管道
 
-**匿名管道**：`CreatePipe(&hRead, &hWrite, &sa, size)`，单向，典型用于重定向子进程 stdio（见 [03](03-process-thread.md)）。内部实现上也是命名管道文件系统（NPFS，`\Device\NamedPipe`）上的实例。坑：`CreatePipe` 创建的句柄**不支持 overlapped I/O**；需要异步读子进程输出时，自己用 `CreateNamedPipe` + 唯一名字造一对。
+**匿名管道**：`CreatePipe(&hRead, &hWrite, &sa, size)`，单向，典型用于重定向子进程 stdio（见 [04](04-process-thread.md)）。内部实现上也是命名管道文件系统（NPFS，`\Device\NamedPipe`）上的实例。坑：`CreatePipe` 创建的句柄**不支持 overlapped I/O**；需要异步读子进程输出时，自己用 `CreateNamedPipe` + 唯一名字造一对。
 
 **命名管道**：`\\.\pipe\<name>`（远程：`\\server\pipe\<name>`，走 SMB）。与 Linux FIFO/Unix socket 对比：
 
@@ -258,7 +258,7 @@ if (ev) { SetEvent(ev); CloseHandle(ev); }
 | 网络 | 否 | 否 | 是（SMB），用 `PIPE_REJECT_REMOTE_CLIENTS` 禁止 |
 | 异步 | `O_NONBLOCK` + epoll | 同左 | `FILE_FLAG_OVERLAPPED` + IOCP |
 
-安全要点：服务器端用 `FILE_FLAG_FIRST_PIPE_INSTANCE` 防止别的进程抢先创建同名管道冒充服务器；显式指定 DACL（默认 DACL 给 Everyone 读权限）；客户端用 `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` 打开，防止被恶意服务器提权冒充（模拟级别见 [安全](09-security.md)）。
+安全要点：服务器端用 `FILE_FLAG_FIRST_PIPE_INSTANCE` 防止别的进程抢先创建同名管道冒充服务器；显式指定 DACL（默认 DACL 给 Everyone 读权限）；客户端用 `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` 打开，防止被恶意服务器提权冒充（模拟级别见 [安全](11-security.md)）。
 
 ### 示例：命名管道服务器（消息模式，每客户端一线程）
 
@@ -348,7 +348,7 @@ const void* q = MapViewOfFile(sec2, FILE_MAP_READ, 0, 0, 0);
 - 无持久性：最后一个句柄和视图消失时对象就没了（没有 `/dev/shm` 残留，也不用 `shm_unlink`）。
 - 视图在不同进程中地址可能不同，结构里用偏移而不是指针；`MapViewOfFileEx` 可指定地址但不保证成功。
 - 同步必须用跨进程内核对象（命名 mutex/event/semaphore），或在共享内存上自旋 + `Interlocked*`；**不能**用 SRW/CV/`WaitOnAddress`。
-- 这也是 Windows 上进程间高带宽通信的底层：ALPC 大消息、DirectX/DWM 共享表面都基于 section。详见 [内存](05-memory.md)。
+- 这也是 Windows 上进程间高带宽通信的底层：ALPC 大消息、DirectX/DWM 共享表面都基于 section。详见 [内存](06-memory.md)。
 
 ### ALPC（Advanced Local Procedure Call）
 
@@ -358,7 +358,7 @@ Windows 内部最重要的本地 IPC，≈ Unix socket + binder 的混合体：
 - 消息传递：小消息直接拷贝（双拷贝经内核缓冲）；大消息通过共享 section 视图零拷贝传递；还可以随消息传递**句柄**、安全上下文（服务器可模拟客户端）、"视图"等属性。
 - 支持同步请求/应答、异步、通过 IOCP 接收；端口关闭时对端收到通知。
 - API（`NtAlpcCreatePort`、`NtAlpcSendWaitReceivePort` 等）**未文档化**；应用程序通过 **RPC 的 `ncalrpc` 传输**或 COM 间接使用它。使用方包括 csrss、LSASS、SCM、各种服务、Windows Defender 等。
-- 与 Linux 对比：D-Bus 是用户态总线守护进程 + Unix socket；binder 是内核驱动 + 对象引用 + 线程池——ALPC 位于"内核内的点对点消息端口"这一层，上面的 RPC/COM 才提供接口描述（IDL）、对象引用、序列化，约等于 binder 的 AIDL 层。见 [COM、RPC 与 WMI](11-com-rpc-wmi.md)。
+- 与 Linux 对比：D-Bus 是用户态总线守护进程 + Unix socket；binder 是内核驱动 + 对象引用 + 线程池——ALPC 位于"内核内的点对点消息端口"这一层，上面的 RPC/COM 才提供接口描述（IDL）、对象引用、序列化，约等于 binder 的 AIDL 层。见 [COM、RPC 与 WMI](16-com-rpc-wmi.md)。
 ```mermaid
 sequenceDiagram
     participant C as 客户端进程
@@ -400,11 +400,11 @@ Winsock 支持 `AF_UNIX` + `SOCK_STREAM`（头文件 `afunix.h`，`struct sockad
 - 路径是 NTFS 上的文件（显示为 reparse point），权限由文件 ACL 控制。
 - **不支持** `SOCK_DGRAM`/`SOCK_SEQPACKET`、**不支持** `SCM_RIGHTS` 句柄传递和 `SCM_CREDENTIALS`；有 `SIO_AF_UNIX_GETPEERPID` ioctl 获取对端 PID。
 - 能和 WSL1 中的 Linux 进程互通；适合移植依赖 Unix socket 的跨平台代码（OpenSSH、Docker 等都在用）。抽象命名空间的支持情况我不确定，建议只用路径名套接字。
-- 套接字整体模型见 [网络](08-networking.md)。
+- 套接字整体模型见 [网络](10-networking.md)。
 
 ### RPC、COM 与其它
 
-- **MS-RPC**：IDL 描述接口，MIDL 生成 stub，传输可选 `ncalrpc`（本地，走 ALPC）、`ncacn_np`（命名管道）、`ncacn_ip_tcp`。Windows 服务对外几乎都是 RPC 接口。详见 [11-com-rpc-wmi.md](11-com-rpc-wmi.md)。
+- **MS-RPC**：IDL 描述接口，MIDL 生成 stub，传输可选 `ncalrpc`（本地，走 ALPC）、`ncacn_np`（命名管道）、`ncacn_ip_tcp`。Windows 服务对外几乎都是 RPC 接口。详见 [11-com-rpc-wmi.md](16-com-rpc-wmi.md)。
 - **COM 进程外服务器**：建立在 RPC 之上（DCOM/ORPC）。
 - **原子表（Atom table）**：系统维护的"字符串 ↔ 16 位整数"表。全局原子表（`GlobalAddAtom`，属于窗口站）可在进程间共享短字符串；本地原子表（`AddAtom`）在进程内。`RegisterWindowMessage`、`RegisterClipboardFormat`、窗口类名也用原子实现，但用的是 win32k 的会话级 user atom table，与全局原子表不是同一张。字符串原子数量有限（0xC000–0xFFFF，约 16K 个），泄漏会耗尽导致 `RegisterClassEx` 等失败。Job UI 限制可隔离全局原子。
 - **DDE**：远古遗留，不要用。
@@ -422,7 +422,7 @@ Winsock 支持 `AF_UNIX` + `SOCK_STREAM`（头文件 `afunix.h`，`struct sockad
 | 本地 C/S 流式或消息通信 | 命名管道 + overlapped/IOCP；跨平台代码可用 AF_UNIX |
 | 大数据量本地共享 | File Mapping + 命名事件/信号量 |
 | 结构化调用、系统服务接口 | RPC（`ncalrpc`）或 COM |
-| 大规模 I/O 事件循环 | IOCP，而非 `WaitForMultipleObjects`（[06](06-io.md)） |
+| 大规模 I/O 事件循环 | IOCP，而非 `WaitForMultipleObjects`（[07](07-io.md)） |
 
 ## 延伸阅读
 

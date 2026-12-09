@@ -1,4 +1,4 @@
-# 08 网络
+# 10 网络
 
 Windows 的网络栈是分层的驱动栈：Winsock（用户态）→ AFD → TCPIP.sys → NDIS → 网卡驱动。BSD socket 的 API 表面基本都在，但高性能编程的范式是 **overlapped + IOCP**，没有 epoll。WI7 对网络着墨不多，本章主要依据官方文档和实践经验；不确定的地方会标注出来。
 
@@ -71,7 +71,7 @@ closesocket(s);                                         // NOT close()
 
 ## 异步模型：overlapped I/O + IOCP
 
-Linux 的思路是**就绪通知**（epoll 告诉你"现在可读了"，你自己去 `read`）。Windows 的思路是**完成通知**：先把缓冲区交给内核（`WSARecv`），数据到了内核直接拷进去，然后往 IOCP 里投递一个"完成包"。这和 io_uring 的模型一致，但 IOCP 早在 NT 3.5（1994）就有了，比 io_uring（2019）早 20 多年。IOCP 的基本原理见 [I/O 模型](06-io.md)。
+Linux 的思路是**就绪通知**（epoll 告诉你"现在可读了"，你自己去 `read`）。Windows 的思路是**完成通知**：先把缓冲区交给内核（`WSARecv`），数据到了内核直接拷进去，然后往 IOCP 里投递一个"完成包"。这和 io_uring 的模型一致，但 IOCP 早在 NT 3.5（1994）就有了，比 io_uring（2019）早 20 多年。IOCP 的基本原理见 [I/O 模型](07-io.md)。
 
 要点：
 - 一个 socket 只需要关联一次：`CreateIoCompletionPort((HANDLE)s, iocp, key, 0)`。
@@ -236,7 +236,7 @@ Windows 选择了完成模型，没有提供公开的"就绪通知 + 大量句�
 - **eBPF for Windows**（`microsoft/ebpf-for-windows`）：
   - 复用 Linux 的工具链：clang 生成 BPF 字节码，用 **PREVAIL** 验证器（在用户态的受保护服务里运行，不在内核里），再由 uBPF 解释执行、JIT，或者**编译成原生 PE 驱动**（HVCI 开启时只能用这种方式）。
   - 钩子有限：XDP（经由 xdp-for-windows）、`bind`、`cgroup/sock_addr`（connect/recv_accept 时可以做重定向）、`sockops` 等。**没有** kprobe/tracepoint 这类通用跟踪钩子。map 类型和 helper 都是 Linux 的子集。
-  - 现状：已有项目在尝试基于它做容器网络数据面，但完成度远不及 Linux，不能把它当成 bpftrace 的替代品（具体版本状态未核实）。Windows 上的跟踪还是用 ETW，见 [工具与调试](13-tools-debugging.md)。
+  - 现状：已有项目在尝试基于它做容器网络数据面，但完成度远不及 Linux，不能把它当成 bpftrace 的替代品（具体版本状态未核实）。Windows 上的跟踪还是用 ETW，见 [工具与调试](20-tools-debugging.md)。
 
 ## 性能相关：RSS、卸载、TCP 参数
 
@@ -249,15 +249,15 @@ Windows 选择了完成模型，没有提供公开的"就绪通知 + 大量句�
 ## AF_UNIX、命名管道与 SMB
 
 - **AF_UNIX**：Windows 10 1803 起支持，头文件 `afunix.h`，`sockaddr_un` 和 Linux 一样。限制：**只支持 `SOCK_STREAM`**（不支持 `SOCK_DGRAM`/`SOCK_SEQPACKET`），**不能传递 fd**（`SCM_RIGHTS` 不可用），没有 `SO_PEERCRED`，但可以用 `SIO_AF_UNIX_GETPEERPID` 拿到对端 PID。是否支持抽象命名空间有不同说法（未核实）。socket 文件在 NTFS 上表现为 `IO_REPARSE_TAG_AF_UNIX` 重解析点。WSL 和 Windows 进程之间可以通过它通信（有一定限制）。
-- **命名管道**才是 Windows 传统的本地 IPC 主力：`\\.\pipe\name`，带 ACL 和身份模拟（impersonation）。它**可以跨网络**：`\\server\pipe\name` 经由 SMB 传输，RPC 的 `ncacn_np` 走的就是这条路。细节见 [同步与 IPC](04-sync-ipc.md)。
-- **SMB**：客户端是 RDBSS + mrxsmb（网络重定向器，挂在 MUP 下面），服务端是 srv2.sys（内核态，相当于 ksmbd）。SMB3 特性包括多通道、SMB Direct（RDMA）、加密、透明故障转移、SMB over QUIC。`Get-SmbConnection`、`Get-SmbSession`、`net use`。oplock 和 lease 见 [文件系统与缓存](07-filesystem-cache.md)。
-- 跨网络的 RPC/DCOM（`ncacn_ip_tcp`、端点映射器 135 端口）见 [COM/RPC/WMI](11-com-rpc-wmi.md)。
+- **命名管道**才是 Windows 传统的本地 IPC 主力：`\\.\pipe\name`，带 ACL 和身份模拟（impersonation）。它**可以跨网络**：`\\server\pipe\name` 经由 SMB 传输，RPC 的 `ncacn_np` 走的就是这条路。细节见 [同步与 IPC](05-sync-ipc.md)。
+- **SMB**：客户端是 RDBSS + mrxsmb（网络重定向器，挂在 MUP 下面），服务端是 srv2.sys（内核态，相当于 ksmbd）。SMB3 特性包括多通道、SMB Direct（RDMA）、加密、透明故障转移、SMB over QUIC。`Get-SmbConnection`、`Get-SmbSession`、`net use`。oplock 和 lease 见 [文件系统与缓存](08-filesystem-cache.md)。
+- 跨网络的 RPC/DCOM（`ncacn_ip_tcp`、端点映射器 135 端口）见 [COM/RPC/WMI](16-com-rpc-wmi.md)。
 
 ## Hyper-V 虚拟交换机与 HNS（简述）
 
 - **vmswitch.sys**：Hyper-V 的虚拟交换机（≈ Linux bridge/OVS），模式有 External、Internal、Private。可以挂扩展（基于 NDIS LWF）。VM 的网卡通过 VMBus 由 netvsc 驱动连接。
 - **HNS（Host Networking Service）**：给容器和 WSL2 创建网络（NAT、透明、overlay、l2bridge）、端点和负载均衡策略，底层组合使用 vmswitch、WinNAT 和 VFP（Virtual Filtering Platform，Azure 主机上的可编程交换机）。`hnsdiag list all`。
-- WSL2 默认走 NAT（虚拟交换机 + WinNAT），Windows 11 22H2 以后可以选择 **mirrored** 网络模式，让 WSL 和宿主共享网卡和地址。详见 [虚拟化与容器](12-virtualization-containers.md)。
+- WSL2 默认走 NAT（虚拟交换机 + WinNAT），Windows 11 22H2 以后可以选择 **mirrored** 网络模式，让 WSL 和宿主共享网卡和地址。详见 [虚拟化与容器](18-virtualization-containers.md)。
 
 ## 观察工具对照
 

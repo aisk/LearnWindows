@@ -1,10 +1,10 @@
-# 07 文件系统与缓存
+# 08 文件系统与缓存
 
-Windows 没有 VFS 层，也没有统一的 dentry/inode cache：文件系统驱动（NTFS、ReFS、FAT）直接处理 IRP，Cache Manager 和内存管理器负责缓存。本章从路径讲到 NTFS 内部，最后讲缓存和过滤驱动。I/O 管理器、IRP 和设备栈见 [I/O 模型](06-io.md)。
+Windows 没有 VFS 层，也没有统一的 dentry/inode cache：文件系统驱动（NTFS、ReFS、FAT）直接处理 IRP，Cache Manager 和内存管理器负责缓存。本章从路径讲到 NTFS 内部，最后讲缓存和过滤驱动。I/O 管理器、IRP 和设备栈见 [I/O 模型](07-io.md)。
 
 ## 路径语法
 
-Linux 只有一种路径：`/` 开头、`/` 分隔，内核原样解析。Windows 的 Win32 路径要先经过 ntdll（`RtlDosPathNameToNtPathName_U` 一族）**改写成 NT 路径**，再交给对象管理器（[对象与句柄](02-objects-handles-registry.md)）。
+Linux 只有一种路径：`/` 开头、`/` 分隔，内核原样解析。Windows 的 Win32 路径要先经过 ntdll（`RtlDosPathNameToNtPathName_U` 一族）**改写成 NT 路径**，再交给对象管理器（[对象与句柄](03-objects-handles-registry.md)）。
 
 | 写法 | 含义 | 转换后的 NT 路径 |
 |---|---|---|
@@ -46,7 +46,7 @@ flowchart TB
 | 挂到任意目录 | **卷挂载点**：在一个 NTFS 空目录上放一个 mount-point 重解析点（`mountvol D:\mnt \\?\Volume{...}\`、`SetVolumeMountPoint`） |
 | `/etc/fstab` | 注册表 `HKLM\SYSTEM\MountedDevices` 保存 卷签名→盘符 的映射 |
 | `blkid`/`lsblk` | `mountvol`、`Get-Volume`、`Get-Partition`、`diskpart`、`fsutil fsinfo volumeinfo C:` |
-| bind mount | 没有直接对应的东西：目录 junction 最接近；容器用 bindflt.sys 过滤驱动实现（[虚拟化与容器](12-virtualization-containers.md)） |
+| bind mount | 没有直接对应的东西：目录 junction 最接近；容器用 bindflt.sys 过滤驱动实现（[虚拟化与容器](18-virtualization-containers.md)） |
 | `umount` / `umount -f` | 先 `FSCTL_LOCK_VOLUME`（卷上有其他打开的句柄时失败），再 `FSCTL_DISMOUNT_VOLUME`；不加锁直接 dismount 是强制卸载，其他句柄随之失效 |
 
 ## 共享模式：强制锁才是默认行为
@@ -158,7 +158,7 @@ dir /r                              # cmd: show streams
 - **压缩**：NTFS 原生的 LZNT1 按文件压缩（`compact /c`，`FILE_ATTRIBUTE_COMPRESSED`，以 16 个簇为一个压缩单元，会影响随机写性能）。Windows 10 新增的 **WOF**（`compact /c /exe:lzx|xpress16k`）面向只读文件，写入后自动解压，系统的 CompactOS 用的就是它。
 - **稀疏文件**：先 `FSCTL_SET_SPARSE`，再用 `FSCTL_SET_ZERO_DATA` 打洞（≈ `fallocate(PUNCH_HOLE)`），`FSCTL_QUERY_ALLOCATED_RANGES` ≈ `SEEK_DATA/SEEK_HOLE`。**和 Linux 不同**：Linux 上 seek 越过 EOF 后写入自动产生洞，Windows 上的文件必须先被标记为 sparse，否则中间部分会真的分配并清零。
 - **预分配**：`SetFileInformationByHandle(FileAllocationInfo)` ≈ `fallocate`；`SetFileValidData` 能跳过清零（需要 `SE_MANAGE_VOLUME_NAME` 权限，会暴露磁盘上的旧数据）。
-- **EFS**：按文件加密，密钥和用户证书绑定（`cipher /e`），对应 Linux 的 fscrypt。整卷加密用 **BitLocker**（≈ LUKS/dm-crypt，可以配合 TPM）。
+- **EFS**：按文件加密，密钥和用户证书绑定（`cipher /e`），对应 Linux 的 fscrypt。整卷加密用 **BitLocker**（≈ LUKS/dm-crypt，见 [存储栈](09-storage-stack.md#bitlocker卷加密)）。
 - **配额**：`$Quota`，按用户（SID）计。
 
 ## ReFS、FAT/exFAT
@@ -178,7 +178,7 @@ Linux 的 page cache 以**物理页**为单位，挂在 inode 的 `address_space
 
 Windows 的 Cache Manager（`Cc*`）是**虚拟块缓存**：
 
-1. 第一次对文件做缓存 I/O 时，文件系统调用 `CcInitializeCacheMap`。Cache Manager 为这个流创建（或复用）一个 **section object**（和 `CreateFileMapping` 同一种机制，见 [内存管理](05-memory.md)）。
+1. 第一次对文件做缓存 I/O 时，文件系统调用 `CcInitializeCacheMap`。Cache Manager 为这个流创建（或复用）一个 **section object**（和 `CreateFileMapping` 同一种机制，见 [内存管理](06-memory.md)）。
 2. 每次 `ReadFile` 都会走到文件系统，再到 `CcCopyRead`。Cache Manager 按 **256 KB 的视图（VACB）** 把文件映射到系统地址空间，然后简单地 `memcpy` 给用户缓冲区。
 3. memcpy 触发缺页，缺页由**内存管理器**处理：通过页错误发出 **paging I/O** 读盘。这个 IRP 带有 `IRP_PAGING_IO | IRP_NOCACHE` 标志，会回到文件系统，再往下发到磁盘。也就是说，同一个文件系统驱动会被调用两次：一次是缓存 I/O，一次是非缓存的分页 I/O。写驱动的人必须处理这种递归。
 4. 物理页留在哪里、何时被回收，**完全由内存管理器决定**（working set、standby list、modified list）。Cache Manager 只管"哪些虚拟视图映射着"。系统缓存本身也有一个 working set。
@@ -235,17 +235,13 @@ Linux 没有"在任意文件系统上叠加一层可拦截的驱动"这种通用
 - 类型：Level 1（独占）、Level 2（共享读）、Batch（跨多次 close/open 保持）、Filter；SMB 2.1 起改用 **lease**（R/RW/RH/RWH，同一客户端的多个句柄共享一个 lease，还可以升级）。
 - 对应 Linux 的 `fcntl(F_SETLEASE)` 和 NFSv4 的 delegation。本地常见用途：索引器和 AV 用 Filter oplock 在"有人要用这个文件"时及时让开，避免造成共享冲突。
 
-## Storage Spaces 简述
+## 卷以下：Storage Spaces、VSS、BitLocker
 
-- **Storage Spaces** ≈ LVM + mdraid：把一组物理盘组成存储池，在池上划分虚拟磁盘（simple、mirror、parity），支持精简配置和分层（SSD+HDD）。PowerShell 命令：`Get-StoragePool`、`New-VirtualDisk`。
-- **Storage Spaces Direct（S2D）**：多台服务器的本地盘组成集群共享存储（≈ Ceph 的超融合用法），通常搭配 ReFS 和 CSV。
-- **VSS（卷影复制）** ≈ LVM/btrfs 快照，由 writer 协调应用，在快照前把数据刷到一致状态。`vssadmin list shadows`。
-
-卷以下的分区、磁盘、storport 以及 Storage Spaces、VSS、BitLocker 的细节见 [存储栈](16-storage-stack.md)。
+存储池（[Storage Spaces / S2D](09-storage-stack.md#storage-spaces-与-storage-spaces-direct) ≈ LVM + mdraid）、[卷影复制 VSS](09-storage-stack.md#vss卷影复制)（≈ LVM/btrfs 快照）和[整卷加密 BitLocker](09-storage-stack.md#bitlocker卷加密)（≈ LUKS/dm-crypt）都位于文件系统之下，见 [存储栈](09-storage-stack.md)。与文件系统直接相关的一点：ReFS 的 integrity streams 发现校验错误时，可以从 Storage Spaces 的镜像副本自动修复（见上文 ReFS）。
 
 ## 安全与 ACL
 
-NTFS 的每个文件都有安全描述符（owner、DACL、SACL），按 ID 去重后存在 `$Secure` 里，文件记录只保存 ID。权限模型（ACE、继承、`icacls`）和 POSIX mode bits 区别很大，详见 [安全](09-security.md)。
+NTFS 的每个文件都有安全描述符（owner、DACL、SACL），按 ID 去重后存在 `$Secure` 里，文件记录只保存 ID。权限模型（ACE、继承、`icacls`）和 POSIX mode bits 区别很大，详见 [安全](11-security.md)。
 
 ## 延伸阅读
 

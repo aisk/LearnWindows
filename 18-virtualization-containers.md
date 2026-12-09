@@ -1,4 +1,4 @@
-# 12 虚拟化与容器
+# 18 虚拟化与容器
 
 Windows 的虚拟化不只是“跑 VM”：现代 Windows 10/11 默认开启 VBS 后，**你的宿主 Windows 本身就运行在 Hyper-V 之上**。本章从 Hyper-V 架构讲起，到 VBS/安全内核、Windows 容器，再到 WSL1/WSL2。
 
@@ -132,7 +132,7 @@ flowchart TB
 
 ### Server silo = job object++
 
-Linux 容器 = namespaces + cgroups + overlayfs + seccomp；Windows 容器的核心原语是 **silo**：一个带额外隔离属性的 **job object**（见 [进程与线程](03-process-thread.md)）。job 本身已提供 cgroup 式的资源限制（CPU rate、内存上限、进程数、I/O 速率），silo 再加上命名空间隔离。silo 的创建是通过 `SetInformationJobObject` 的未公开 information class 完成的；对外只通过 HCS 暴露。
+Linux 容器 = namespaces + cgroups + overlayfs + seccomp；Windows 容器的核心原语是 **silo**：一个带额外隔离属性的 **job object**（见 [进程与线程](04-process-thread.md)）。job 本身已提供 cgroup 式的资源限制（CPU rate、内存上限、进程数、I/O 速率），silo 再加上命名空间隔离。silo 的创建是通过 `SetInformationJobObject` 的未公开 information class 完成的；对外只通过 HCS 暴露。
 
 | 隔离维度 | Linux | Windows server silo |
 |---|---|---|
@@ -181,7 +181,7 @@ HCS 同时也负责 Hyper-V 轻量 VM（WSL2、Windows Sandbox 的 VM 都是 HCS
 
 ### wcifs vs overlayfs
 
-overlayfs 在 VFS 层把 lowerdir/upperdir 合成一个挂载点，copy-up 发生在写时。wcifs 是 **文件系统 minifilter**（见 [I/O](06-io.md)、[文件系统](07-filesystem-cache.md)）：容器 scratch 卷里放的是指向只读层文件的**占位符（reparse point / placeholder）**，打开时 filter 重定向到底层只读层，写时再展开成真实文件。层本身以目录或 VHD(X) 形式存放在 `C:\ProgramData\docker\windowsfilter\`。`bindflt.sys` 则提供类似 bind mount 的目录映射（卷挂载）。
+overlayfs 在 VFS 层把 lowerdir/upperdir 合成一个挂载点，copy-up 发生在写时。wcifs 是 **文件系统 minifilter**（见 [I/O](07-io.md)、[文件系统](08-filesystem-cache.md)）：容器 scratch 卷里放的是指向只读层文件的**占位符（reparse point / placeholder）**，打开时 filter 重定向到底层只读层，写时再展开成真实文件。层本身以目录或 VHD(X) 形式存放在 `C:\ProgramData\docker\windowsfilter\`。`bindflt.sys` 则提供类似 bind mount 的目录映射（卷挂载）。
 
 ### Windows Sandbox
 
@@ -201,7 +201,7 @@ Windows 10 1903+ Pro/Enterprise 的“一次性桌面”：基于 Hyper-V 的轻
 ### WSL2：真正的 Linux 内核跑在轻量 VM 中
 
 - 一个由 HCS 管理的 **utility VM**（可选功能 “Virtual Machine Platform”，即使在 Home 版也可用），运行微软构建的 **真正 Linux 内核**（源码 `microsoft/WSL2-Linux-Kernel`，可在 `.wslconfig` 中用 `kernel=` 替换为自己编译的）。所有发行版共享**同一个 VM 和内核**，各发行版是该 VM 中的独立 namespace/容器。
-- 根文件系统是 **ext4 in VHDX**（`ext4.vhdx`），Linux 内的文件操作就是原生 ext4 速度（VHDX 机制见 [存储栈](16-storage-stack.md)）。
+- 根文件系统是 **ext4 in VHDX**（`ext4.vhdx`），Linux 内的文件操作就是原生 ext4 速度（VHDX 机制见 [存储栈](09-storage-stack.md)）。
 - 文件互访，两个方向都走 **9P（Plan 9 protocol）over Hyper-V socket（AF_HYPERV / vsock）**：
   - Windows → Linux：`\\wsl.localhost\<distro>\`（旧名 `\\wsl$`），Windows 端是一个网络重定向器，VM 内跑 9P 服务器。
   - Linux → Windows：`/mnt/c` 仍叫 **DrvFs**，但在 WSL2 中实际上是 9P 客户端挂载到宿主的 9P 服务器。跨边界 I/O 很慢——经验法则：**代码和构建放在 Linux 侧的 ext4 里**，不要在 `/mnt/c` 下 `git status`/`npm install`。
@@ -262,5 +262,5 @@ flowchart TB
 
 - Windows Internals 7th Part 2, Ch.9 “Virtualization technologies” — The Windows hypervisor（partitions、hypercalls/TLFS、intercepts、SynIC、WHP & EXO partitions、nested virtualization）、The virtualization stack（VMMS/VMWP、VID、VMBus、VA-backed VMs）、VBS（VTLs/VSM）、The Secure Kernel（HVCI、VSM startup）、Isolated User Mode（trustlets、VBS enclaves）
 - Windows Internals 7th Part 1, Ch.3 “Processes and jobs” — Pico processes & WSL、Job objects、Windows containers (server silos)
-- 同系列：[架构](01-architecture.md)、[进程与线程（job）](03-process-thread.md)、[安全](09-security.md)、[文件系统（minifilter）](07-filesystem-cache.md)
+- 同系列：[架构](01-architecture.md)、[进程与线程（job）](04-process-thread.md)、[安全](11-security.md)、[文件系统（minifilter）](08-filesystem-cache.md)
 - Microsoft Learn：“Hyper-V Top-Level Functional Specification”、“Windows Hypervisor Platform API”、“Isolation modes (Windows containers)”、“Comparing WSL 1 and WSL 2”

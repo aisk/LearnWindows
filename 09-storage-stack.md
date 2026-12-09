@@ -1,6 +1,6 @@
-# 16 存储栈（文件系统以下）
+# 09 存储栈（文件系统以下）
 
-[I/O 系统](06-io.md) 讲了 IRP 和设备栈，[文件系统与缓存](07-filesystem-cache.md) 讲了 NTFS 和 Cache Manager。本章往下走：从卷到分区、磁盘、storport 和硬件，再讲快照、加密、虚拟磁盘这些挂在栈中间的组件。Linux 这边对应的是 block layer、device mapper、md 和 nvme/sd 驱动。
+[I/O 系统](07-io.md) 讲了 IRP 和设备栈，[文件系统与缓存](08-filesystem-cache.md) 讲了 NTFS 和 Cache Manager。本章往下走：从卷到分区、磁盘、storport 和硬件，再讲快照、加密、虚拟磁盘这些挂在栈中间的组件。Linux 这边对应的是 block layer、device mapper、md 和 nvme/sd 驱动。
 
 ## 分层总览
 
@@ -31,7 +31,7 @@ flowchart TB
 
 | 层 | Windows | Linux | 说明 |
 |---|---|---|---|
-| 文件系统 | ntfs.sys、refs.sys、fastfat、exfat | ext4、xfs、btrfs | 见 [07](07-filesystem-cache.md) |
+| 文件系统 | ntfs.sys、refs.sys、fastfat、exfat | ext4、xfs、btrfs | 见 [08](08-filesystem-cache.md) |
 | 卷快照 | volsnap.sys（卷过滤） | dm-snapshot / LVM thin snapshot；btrfs/ZFS 在 FS 层做 | |
 | 卷加密 | fvevol.sys（BitLocker，卷过滤） | dm-crypt | |
 | 卷 | volmgr.sys（基本盘）、volmgrx.sys（动态盘）、volume.sys | 分区块设备本身、dm-linear、md | Windows 里"卷"是独立的设备对象，不等于分区 |
@@ -66,7 +66,7 @@ WI7 Part 1 Ch.6 的 `!irp` 实验里能看到一次 NTFS 写入在 Win10 上经�
 Linux 每个块设备都可以选调度器：`/sys/block/nvme0n1/queue/scheduler` 里有 `none`、`mq-deadline`、`kyber`、`bfq`，cgroup v2 还有 `io.weight`/`io.max`/`io.latency`。**Windows 没有对应的东西**，没有电梯算法可以换，也没有通用的按组限速。
 
 - 请求按 FIFO 进入 storport 的队列，排序和合并基本交给硬件（NCQ、NVMe 多队列）。
-- 能调的只有 **I/O 优先级**（详见 [06 I/O 优先级](06-io.md#io-优先级)）：Very Low 的 idle 退让策略由 classpnp 实现，所以对所有磁盘都有效。按 WI7 的说法，分层优先级策略只有 ataport 和 usbstor 实现，storport/scsiport 不实现。所有 port 驱动都会把 Critical（内存管理器分页 I/O）插到队首。
+- 能调的只有 **I/O 优先级**（详见 [06 I/O 优先级](07-io.md#io-优先级)）：Very Low 的 idle 退让策略由 classpnp 实现，所以对所有磁盘都有效。按 WI7 的说法，分层优先级策略只有 ataport 和 usbstor 实现，storport/scsiport 不实现。所有 port 驱动都会把 Critical（内存管理器分页 I/O）插到队首。
 - 存储 QoS：Hyper-V / Storage Spaces Direct 有 Storage QoS 策略（`New-StorageQosPolicy`），作用范围是 VM 虚拟盘，不是通用的进程级控制。前面栈里的 iorate.sys 看名字是 I/O 速率控制过滤驱动，公开资料很少（不确定）。
 
 ## 分区表：MBR 与 GPT
@@ -87,7 +87,7 @@ Windows 系统盘的典型 GPT 布局（类型 GUID 可以在 `diskpart` 的 `de
 | Basic data（NTFS，C:） | `EBD0A0A2-B9E5-4433-87C0-68B6B72699C7` | 系统卷 | Linux 原本也共用这个 GUID，后来有了自己的 `0FC63DAF-...` |
 | Recovery（WinRE） | `DE94BBA4-06D1-4D40-A16A-BFD50179D6AC` | `Winre.wim`，不分配盘符 | 救援分区 |
 
-GPT 分区属性里有 `GPT_BASIC_DATA_ATTRIBUTE_NO_DRIVE_LETTER`、`..._HIDDEN`、`..._READ_ONLY` 等标志，mount manager 会遵守。启动流程和这些分区的用途见 [17 布局与部署](17-layout-deployment-wow64.md)。
+GPT 分区属性里有 `GPT_BASIC_DATA_ATTRIBUTE_NO_DRIVE_LETTER`、`..._HIDDEN`、`..._READ_ONLY` 等标志，mount manager 会遵守。启动流程和这些分区的用途见 [启动与关机](01-architecture.md#启动与关机)。
 
 ## 基本盘与动态盘
 
@@ -115,7 +115,7 @@ mountmgr.sys 相当于内核里的 udev + `/etc/fstab`：
 1. 卷设备到达时（PnP 设备接口通知），volmgr 向 mountmgr 报告这个卷的**唯一 ID**。MBR 盘上是磁盘签名 + 分区偏移，GPT 盘上是分区 GUID，具体编码以实测为准。
 2. mountmgr 为卷创建持久的 **卷 GUID 名**：`\GLOBAL??\Volume{xxxxxxxx-...}`，链接到 `\Device\HarddiskVolumeN`。这个 GUID 由 mountmgr 分配，不是 GPT 分区 GUID，也不是文件系统 UUID。
 3. 查 `HKLM\SYSTEM\MountedDevices`：如果这个唯一 ID 以前分配过盘符（值名 `\DosDevices\C:`），就沿用；否则（自动挂载开启、分区不是隐藏或 no-drive-letter）分配下一个空闲盘符，并写回注册表。
-4. 盘符本身只是 `\GLOBAL??\C:` 符号链接（见 [对象与句柄](02-objects-handles-registry.md)）。卷 GUID 路径和目录挂载点（NTFS 重解析点）见 [07](07-filesystem-cache.md#卷盘符与挂载点)。
+4. 盘符本身只是 `\GLOBAL??\C:` 符号链接（见 [对象与句柄](03-objects-handles-registry.md)）。卷 GUID 路径和目录挂载点（NTFS 重解析点）见 [08](08-filesystem-cache.md#卷盘符与挂载点)。
 
 | 需求 | Windows | Linux |
 |---|---|---|
@@ -146,14 +146,14 @@ sequenceDiagram
 ```
 
 - 文件系统驱动启动时调用 `IoRegisterFileSystem` 登记自己，按类型（磁盘、光盘、网络）分到不同的列表。这些列表相当于 `/proc/filesystems`。
-- **VPB**（Volume Parameter Block）把存储栈的卷设备对象和文件系统创建的卷设备对象连起来（见 [07](07-filesystem-cache.md) 路径解析图的最后一步）。文件系统的设备对象**不挂**在卷设备栈上，是另起的一个栈，minifilter 挂在它上面。
+- **VPB**（Volume Parameter Block）把存储栈的卷设备对象和文件系统创建的卷设备对象连起来（见 [08](08-filesystem-cache.md) 路径解析图的最后一步）。文件系统的设备对象**不挂**在卷设备栈上，是另起的一个栈，minifilter 挂在它上面。
 - **File system recognizer**（fs_rec.sys）是一个小驱动，代 FAT/exFAT/UDF/CDFS 等不常用的文件系统注册。它只识别格式，认出来后让 I/O 管理器加载真正的驱动，再重试挂载。这样不常用的文件系统驱动就不必常驻内存。
 - 没人认领时由 **RAW** 文件系统接管：卷仍然可以按原始扇区访问，资源管理器会提示格式化。卷开头如果有 `FILE_SYSTEM_RECOGNITION_STRUCTURE`，系统就知道这是"合法但不认识"的文件系统，不再提示格式化（`FSCTL_QUERY_FILE_SYSTEM_RECOGNITION`）。
 - 卸载：`FSCTL_LOCK_VOLUME` + `FSCTL_DISMOUNT_VOLUME`，或 `fsutil volume dismount C:`、`mountvol X: /P`。被卸载的卷下次被访问时会**重新走挂载流程**，所以"卸载"在 Windows 上往往只是暂时的，要彻底不挂载需要移除盘符或让卷离线（`Set-Disk -IsOffline $true`）。
 
 ## Storage Spaces 与 Storage Spaces Direct
 
-[07](07-filesystem-cache.md#storage-spaces-简述) 有简述，这里补上存储栈视角：
+从存储栈视角看：
 
 - **结构**：物理盘 → **存储池**（pool）→ **虚拟磁盘**（Storage Spaces 称 virtual disk 或 space）→ 分区 → 卷。spaceport.sys 把虚拟磁盘作为真正的磁盘设备暴露出来（`Get-Disk` 里 BusType 显示为 `Spaces`），上面照常跑 partmgr/volmgr。
 - **弹性**（resiliency）：Simple（条带，≈ RAID-0）、Mirror（双向或三向，≈ RAID-1/10）、Parity（单或双奇偶，≈ RAID-5/6）。数据按 **slab**（默认 256 MB）分配，所以支持**精简配置**（thin provisioning），加盘后可以重新平衡（`Optimize-StoragePool`）。
@@ -232,7 +232,7 @@ vssadmin create shadow /for=C:        # Server SKUs only; on client use backup t
 | 元数据 | 卷内的 FVE 元数据块（多份冗余） | LUKS 头（分区开头） |
 | 启动 | 引导管理器在未加密的 ESP 上，TPM 用 PCR（Secure Boot 状态等）**封存** VMK，测量值变了就要求恢复密钥 | `/boot` 或 UKI 不加密，initramfs 解锁 |
 
-- **测量启动**是关键：固件、引导配置（比如 `bcdedit /debug on`，见 [13](13-tools-debugging.md)）、Secure Boot 策略一变，PCR 就对不上，开机时会要求输入恢复密钥。BIOS/固件升级前要先 `Suspend-BitLocker` 或 `manage-bde -protectors -disable C:`。暂停期间 VMK 用一个**明文的 clear key** 保护，数据仍然是加密的，但等于没有锁。TPM 与 Secure Boot 见 [安全](09-security.md)。
+- **测量启动**是关键：固件、引导配置（比如 `bcdedit /debug on`，见 [20](20-tools-debugging.md)）、Secure Boot 策略一变，PCR 就对不上，开机时会要求输入恢复密钥。BIOS/固件升级前要先 `Suspend-BitLocker` 或 `manage-bde -protectors -disable C:`。暂停期间 VMK 用一个**明文的 clear key** 保护，数据仍然是加密的，但等于没有锁。TPM 与 Secure Boot 见 [安全](11-security.md)。
 - 新盘默认"仅加密已用空间"，转换在后台在线进行（`manage-bde -status` 能看到进度）。家庭版叫"设备加密"（Device Encryption），条件满足时自动开启，恢复密钥上传到 Microsoft 账户。
 - 自加密硬盘（eDrive，把加密交给 SSD 硬件）：自从 SSD 固件加密曝出漏洞（2018）后，系统默认改为软件加密。
 - WI7 Part 2 Ch.11 提到的 **encryption offload**：BitLocker 存在时，NTFS 可以把 EFS 的文件加密也交给 fvevol 去做（通过 IRP extension 传递文件偏移）。
@@ -268,7 +268,7 @@ diskpart
 
 - 附加后 VHDX 就是一块真正的磁盘：有 `\\.\PhysicalDriveN`，走完整的 partmgr/volmgr/mountmgr 流程。所以 VHDX 里还能再开 BitLocker。ISO 用 `Mount-DiskImage` 挂成光驱。
 - **Native boot**：Windows 可以直接从 VHDX 启动（BCD 指向 `vhd=` 设备）。
-- Hyper-V 虚拟机、WSL2 的 `ext4.vhdx`、Windows 容器的层、Dev Drive 都用 VHDX（见 [虚拟化与容器](12-virtualization-containers.md)）。
+- Hyper-V 虚拟机、WSL2 的 `ext4.vhdx`、Windows 容器的层、Dev Drive 都用 VHDX（见 [虚拟化与容器](18-virtualization-containers.md)）。
 
 ## iSCSI、MPIO、TRIM
 
@@ -358,7 +358,7 @@ int wmain(void)
 | `IOCTL_DISK_GET_LENGTH_INFO` | 磁盘或卷的字节长度 | `BLKGETSIZE64` |
 | `IOCTL_STORAGE_GET_DEVICE_NUMBER` | 设备号与分区号（卷句柄上可以用来反查它在哪块盘） | `major:minor` |
 | `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS` | 卷 → (盘号, 偏移, 长度) 列表；跨盘卷会返回多段 | `dmsetup table` |
-| `IOCTL_STORAGE_QUERY_PROPERTY` + `StorageAccessAlignmentProperty` | 逻辑/物理扇区大小（512e 检测，见 [06](06-io.md#deviceiocontrol--ioctl)） | `BLKPBSZGET` |
+| `IOCTL_STORAGE_QUERY_PROPERTY` + `StorageAccessAlignmentProperty` | 逻辑/物理扇区大小（512e 检测，见 [07](07-io.md#deviceiocontrol--ioctl)） | `BLKPBSZGET` |
 | `IOCTL_STORAGE_QUERY_PROPERTY` + `StorageDeviceProtocolSpecificProperty` | NVMe Identify / SMART 日志页透传 | `nvme id-ctrl`、`NVME_IOCTL_ADMIN_CMD` |
 | `IOCTL_SCSI_PASS_THROUGH_DIRECT` | 发原始 SCSI CDB | `SG_IO` |
 

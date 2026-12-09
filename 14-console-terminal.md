@@ -47,7 +47,7 @@ Linux 的"控制终端"是 session 的属性（`setsid` + 打开 tty 获得）�
 - 窗口的拥有者是 conhost：`GetWindowThreadProcessId(GetConsoleWindow())` 返回的是 conhost 的 PID（Windows 7 之前是 csrss）。
 - 控制台没有 "session leader"：最后一个附着进程退出，控制台才销毁；关闭窗口时所有附着进程收到 `CTRL_CLOSE_EVENT`（类似 `SIGHUP`）。
 
-PE 子系统字段见 [架构](01-architecture.md)，进程创建参数见 [进程与线程](03-process-thread.md)。
+PE 子系统字段见 [架构](01-architecture.md)，进程创建参数见 [进程与线程](04-process-thread.md)。
 
 ## 标准句柄：stdin/stdout/stderr
 
@@ -56,7 +56,7 @@ Windows 没有"fd 0/1/2 是约定俗成的整数"这回事。每个进程在 PEB
 来源有三种：
 
 1. **控制台附着时**：系统为新控制台打开输入/输出句柄并填进去（或从父进程继承控制台时复用）。
-2. **`STARTF_USESTDHANDLES`**：父进程在 `STARTUPINFO.hStdInput/hStdOutput/hStdError` 里指定。句柄必须可继承，且 `bInheritHandles = TRUE`（或配合 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 精确限定继承集，见 [对象与句柄](02-objects-handles-registry.md)）。
+2. **`STARTF_USESTDHANDLES`**：父进程在 `STARTUPINFO.hStdInput/hStdOutput/hStdError` 里指定。句柄必须可继承，且 `bInheritHandles = TRUE`（或配合 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 精确限定继承集，见 [对象与句柄](03-objects-handles-registry.md)）。
 3. 什么都没有（`DETACHED_PROCESS` 的 GUI/服务进程）：`GetStdHandle` 返回 `NULL`，CRT 的 `printf` 静默失败。
 
 重定向到管道的标准写法（≈ `pipe` + `dup2` + `fork/exec`）：
@@ -114,7 +114,7 @@ BOOL isConsole = GetConsoleMode(h, &mode);   // succeeds only for console handle
 - 用 `WriteFile` 输出 UTF-8 时，多字节字符可能被拆在两次写里；现代 conhost 会缓存不完整的序列，旧版本会输出乱码（以实际系统版本为准）。
 - 早期 Windows 10 下，输入代码页设为 65001 时用 `ReadFile` 读非 ASCII 输入会得到空数据或截断；较新版本改善了但仍不建议依赖，交互输入优先用 `ReadConsoleW`。
 - CRT 的 `printf` 在文本模式下还会做 `\n → \r\n` 转换；可以 `_setmode(_fileno(stdout), _O_U16TEXT)` 让 `wprintf` 直接走宽字符。
-- 进程级 UTF-8（清单 `activeCodePage`）只改变 ACP，**不改变控制台代码页**，见 [工具与调试](13-tools-debugging.md) 的 UTF-8 一节。
+- 进程级 UTF-8（清单 `activeCodePage`）只改变 ACP，**不改变控制台代码页**，见 [API 约定与编程须知](02-api-conventions.md#83-字符串实践utf-8-还是-utf-16) 的 UTF-8 一节。
 
 ## Console API vs termios
 
@@ -280,7 +280,7 @@ Windows：
 
 1. 在 `ENABLE_PROCESSED_INPUT` 模式下，conhost 识别 Ctrl+C / Ctrl+Break。
 2. 系统向**附着到该控制台的所有进程**投递 `CTRL_C_EVENT` / `CTRL_BREAK_EVENT`（不区分前后台）。
-3. 每个进程内，系统**新建一个线程**执行 `kernelbase!CtrlRoutine`，按注册的逆序调用 `SetConsoleCtrlHandler` 的 handler；全部返回 `FALSE` 时默认动作是 `ExitProcess`。handler 示例见 [进程与线程](03-process-thread.md)。
+3. 每个进程内，系统**新建一个线程**执行 `kernelbase!CtrlRoutine`，按注册的逆序调用 `SetConsoleCtrlHandler` 的 handler；全部返回 `FALSE` 时默认动作是 `ExitProcess`。handler 示例见 [进程与线程](04-process-thread.md)。
 
 | 概念 | Linux | Windows |
 |---|---|---|
@@ -297,7 +297,7 @@ Windows：
 - `CTRL_C_EVENT` **不能限定到某个进程组**：`dwProcessGroupId` 非 0 时调用成功，但该组进程收不到 Ctrl+C；传 0 则发给整个控制台（包括调用者自己）。
 - 用 `CREATE_NEW_PROCESS_GROUP` 创建的进程，Ctrl+C 处理默认被禁用（相当于继承了 `SetConsoleCtrlHandler(NULL, TRUE)`），只响应 Ctrl+Break。
 - 因此"优雅地中断一个子进程"的常见做法是：子进程放入新进程组，父进程发 `CTRL_BREAK_EVENT` 给该组；或者子进程在另一个控制台里，父进程临时 `FreeConsole` + `AttachConsole(childPid)` + `GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0)`（自己先忽略 Ctrl+C），再切回。都很丑，这是 Windows 缺少 `kill(pid, SIGINT)` 的直接代价。
-- GUI 进程和服务没有控制台，收不到这些事件；对它们只能用窗口消息、服务控制或自定义 IPC（参见 [系统机制](10-system-mechanisms.md)）。
+- GUI 进程和服务没有控制台，收不到这些事件；对它们只能用窗口消息、服务控制或自定义 IPC（参见 [服务、日志与诊断](13-services-diagnostics.md#服务与-scm-vs-systemd)）。
 
 在 ConPTY 下，终端往输入管道写 `0x03`，conhost 在 processed 模式下照样转换成 `CTRL_C_EVENT`——与 Linux 终端写 `^C` 到 pty master 的效果一致。
 
@@ -305,7 +305,7 @@ Windows：
 
 - **cmd.exe**：经典控制台 shell，管道 `a | b` 用匿名管道连接两个进程的标准句柄，传输的是**字节**（编码随各程序而定）。行编辑、历史都来自 conhost。
 - **PowerShell**：管道里传的是 **.NET 对象**（`Get-Process | Where-Object CPU -gt 10 | Sort-Object WS`），没有 "解析 `ps` 文本输出" 这一步。只有在与外部程序交互时才转为文本：写给原生程序时按 `$OutputEncoding` 编码，读原生程序输出时按 `[Console]::OutputEncoding` 解码成字符串行。后果是早期版本中 `a.exe | b.exe` 或 `a.exe > file` 会把二进制数据弄坏；PowerShell 7.4 起原生程序之间的管道和重定向保留原始字节（以版本说明为准）。Windows PowerShell 5.1 的 `>` 默认写 UTF-16LE 文件，也是常见坑。
-- 参数传递：Windows 的命令行是**一整个字符串**（`GetCommandLineW`），由每个程序自己（通常是 CRT）拆成 `argv`，没有 `execve` 的 `argv[]` 数组。不同程序的拆分规则不一，这是 shell 引号问题的根源（`CreateProcess` 参见 [进程与线程](03-process-thread.md)）。
+- 参数传递：Windows 的命令行是**一整个字符串**（`GetCommandLineW`），由每个程序自己（通常是 CRT）拆成 `argv`，没有 `execve` 的 `argv[]` 数组。不同程序的拆分规则不一，这是 shell 引号问题的根源（`CreateProcess` 参见 [进程与线程](04-process-thread.md)）。
 
 ## SSH 服务端
 
@@ -353,4 +353,4 @@ Windows 自带 OpenSSH（可选功能，`sshd` 服务）。交互会话时 sshd 
 - Microsoft Learn："Consoles"文档集（Console API 参考、"Classic Console API vs Virtual Terminal"、"Console Virtual Terminal Sequences"、"Creating a Pseudoconsole session"、`GenerateConsoleCtrlEvent`、`SetConsoleCtrlHandler`）
 - Windows Command Line 博客的 ConPTY 系列文章（Rich Turner 等，2018）
 - microsoft/terminal（Windows Terminal + OpenConsole 源码）；PowerShell/Win32-OpenSSH 项目文档
-- 本书相关章节：[架构](01-architecture.md)、[对象与句柄](02-objects-handles-registry.md)、[进程与线程](03-process-thread.md)、[I/O 系统](06-io.md)、[工具与调试](13-tools-debugging.md)
+- 本书相关章节：[架构](01-architecture.md)、[对象与句柄](03-objects-handles-registry.md)、[进程与线程](04-process-thread.md)、[I/O 系统](07-io.md)、[工具与调试](20-tools-debugging.md)

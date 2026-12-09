@@ -1,4 +1,4 @@
-# 03 进程、线程、Job、调度、Fiber
+# 04 进程、线程、Job、调度、Fiber
 
 Windows 的进程是"资源容器"，线程才是调度单位；没有 fork、没有信号、没有僵尸进程。本章把 Linux 的 task/进程模型逐项映射到 Windows，并指出类比失效的地方。
 
@@ -98,9 +98,9 @@ ETW 的 `Microsoft-Windows-Kernel-Process` provider、Process Monitor 的 Proces
 ## 环境变量与当前目录
 
 - 环境块是 `PEB` 里一段 `NAME=VALUE\0...\0\0` 的 UTF-16 内存，`GetEnvironmentVariableW`/`SetEnvironmentVariableW` 操作它。变量名**大小写不敏感**（`Path` 与 `PATH` 是同一个）。CRT 启动时把环境复制了一份给 `getenv` 用：`_putenv` 会同时更新两边，但直接 `SetEnvironmentVariableW` 改的值 `getenv` 看不到——混用是坑。
-- 系统/用户级默认环境存于注册表（`HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`、`HKCU\Environment`），Explorer 在收到 `WM_SETTINGCHANGE` 时刷新；已运行的进程不受影响（见 [目录布局、部署与 WOW64](17-layout-deployment-wow64.md)）。
+- 系统/用户级默认环境存于注册表（`HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`、`HKCU\Environment`），Explorer 在收到 `WM_SETTINGCHANGE` 时刷新；已运行的进程不受影响（见 [目录布局与软件部署](19-layout-deployment.md)）。
 - **当前目录是进程级**（和 Linux 一样，但没有 `CLONE_FS` 那种按线程分开的选项），多线程里 `SetCurrentDirectory` 会影响所有线程的相对路径解析。
-- **每个盘符各有一个当前目录**：cmd 通过隐藏环境变量 `=C:`、`=D:` 记住它们；`D:foo.txt`（无反斜杠）表示"D 盘当前目录下的 foo.txt"。路径语义细节见 [文件系统](07-filesystem-cache.md)。
+- **每个盘符各有一个当前目录**：cmd 通过隐藏环境变量 `=C:`、`=D:` 记住它们；`D:foo.txt`（无反斜杠）表示"D 盘当前目录下的 foo.txt"。路径语义细节见 [文件系统](08-filesystem-cache.md)。
 - 打开的当前目录会持有该目录的句柄，导致目录无法删除（Linux 上可以删 cwd）。
 
 ## 映像加载器（ntdll Ldr）vs ld.so
@@ -199,7 +199,7 @@ flowchart LR
     UEF --> WER["WER 生成转储并终止"]
 ```
 
-SEH 要点：异常由 CPU trap → 内核 `KiDispatchException` → 回到用户态 `ntdll!KiUserExceptionDispatcher` → 先 VEH、再基于栈帧的 SEH（x64 上是基于表的 unwind 信息 `.pdata`，非 x86 的 `fs:[0]` 链表）→ 未处理则走 `UnhandledExceptionFilter` → WER（Windows Error Reporting）生成转储并终止。与信号处理函数相比，SEH 处理器运行在出错线程的原栈上、可以安全 unwind（C++ 异常在 MSVC 中就是建在 SEH 之上的），也没有"async-signal-safe"的限制——因为它是同步的。崩溃转储收集见 [工具与调试](13-tools-debugging.md)。
+SEH 要点：异常由 CPU trap → 内核 `KiDispatchException` → 回到用户态 `ntdll!KiUserExceptionDispatcher` → 先 VEH、再基于栈帧的 SEH（x64 上是基于表的 unwind 信息 `.pdata`，非 x86 的 `fs:[0]` 链表）→ 未处理则走 `UnhandledExceptionFilter` → WER（Windows Error Reporting）生成转储并终止。与信号处理函数相比，SEH 处理器运行在出错线程的原栈上、可以安全 unwind（C++ 异常在 MSVC 中就是建在 SEH 之上的），也没有"async-signal-safe"的限制——因为它是同步的。崩溃转储收集见 [工具与调试](20-tools-debugging.md)。
 
 ## 线程：ETHREAD/TEB，CreateThread vs pthread
 
@@ -222,7 +222,7 @@ CloseHandle(h);                     // ~ pthread_detach semantics: closing doesn
 | `pthread_key_create` 析构函数 | `FlsAlloc(callback)`——FLS 带回调，线程（或 fiber）结束时调用；TLS 无回调 |
 | 栈大小 `ulimit -s`/attr | PE 头的 `SizeOfStackReserve/Commit`（链接选项 `/STACK`），或 `CreateThread` 的 `STACK_SIZE_PARAM_IS_A_RESERVATION` |
 
-每个线程有两个栈（用户栈 + 内核栈），用户栈按需提交，靠 guard page 增长（见 [内存](05-memory.md)）。线程创建时 ntdll 也会为每个 DLL 调用 `DllMain(DLL_THREAD_ATTACH)`，所以 Windows 线程创建比 Linux 的 `clone` 重。生产代码通常用**线程池**（`TrySubmitThreadpoolCallback`、`CreateThreadpoolWork`；内核层是 Worker Factory 对象）而不是裸线程，I/O 部分见 [I/O 模型](06-io.md)。
+每个线程有两个栈（用户栈 + 内核栈），用户栈按需提交，靠 guard page 增长（见 [内存](06-memory.md)）。线程创建时 ntdll 也会为每个 DLL 调用 `DllMain(DLL_THREAD_ATTACH)`，所以 Windows 线程创建比 Linux 的 `clone` 重。生产代码通常用**线程池**（`TrySubmitThreadpoolCallback`、`CreateThreadpoolWork`；内核层是 Worker Factory 对象）而不是裸线程，I/O 部分见 [I/O 模型](07-io.md)。
 
 ## 调度：32 级优先级 vs CFS/EEVDF
 
@@ -314,7 +314,7 @@ ResumeThread(pi.hThread);
 | `PR_SET_PDEATHSIG`、systemd `KillMode` | `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` |
 | 无 | UI 限制（禁止访问剪贴板、全局原子、`ExitWindows` 等）、`JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION` |
 
-**Silo**：Job 的扩展。Application silo 用于 Desktop Bridge/打包应用；**Server silo** 为 Windows Server 容器提供对象命名空间、注册表、网络等的隔离——这是 Windows 版的"namespaces"，与 Job（≈ cgroups）组合成容器。详见 [虚拟化与容器](12-virtualization-containers.md)。
+**Silo**：Job 的扩展。Application silo 用于 Desktop Bridge/打包应用；**Server silo** 为 Windows Server 容器提供对象命名空间、注册表、网络等的隔离——这是 Windows 版的"namespaces"，与 Job（≈ cgroups）组合成容器。详见 [虚拟化与容器](18-virtualization-containers.md)。
 
 观察：Process Explorer 可以给 Job 内的进程配置颜色高亮（Options → Configure Colors → Jobs），属性页有 Job 标签；WinDbg `!job`；`Get-CimInstance Win32_Process` 拿不到 Job 信息，需 API。
 
@@ -326,7 +326,7 @@ APC（Asynchronous Procedure Call）是挂在**特定线程**上的回调队列�
 - **用户 APC**：`QueueUserAPC(fn, hThread, param)`。只有当目标线程进入**可告警等待（alertable wait）**时才执行：`SleepEx(.., TRUE)`、`WaitForSingleObjectEx(.., TRUE)`、`WaitForMultipleObjectsEx`、`MsgWaitForMultipleObjectsEx(MWMO_ALERTABLE)`、`SignalObjectAndWait`、`GetQueuedCompletionStatusEx(.., TRUE)`。等待函数返回 `WAIT_IO_COMPLETION`。
 - **特殊用户 APC**（内核机制自 Win10 RS5 起存在，经 `NtQueueApcThreadEx` 暴露；公开 API `QueueUserAPC2` + `QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC` 要求 Windows 11）：不需要可告警状态就会打断线程执行，语义更接近信号，也继承了信号的所有重入难题。
 
-与信号的差别：APC 面向线程而非进程；普通用户 APC 是**协作式**的（只在你同意的点交付），因此没有 async-signal-safety 问题，也没有 `EINTR` 遍地开花。`ReadFileEx`/`WriteFileEx` 的完成回调、`SetWaitableTimer` 的回调都通过 APC 交付（见 [I/O 模型](06-io.md)）。
+与信号的差别：APC 面向线程而非进程；普通用户 APC 是**协作式**的（只在你同意的点交付），因此没有 async-signal-safety 问题，也没有 `EINTR` 遍地开花。`ReadFileEx`/`WriteFileEx` 的完成回调、`SetWaitableTimer` 的回调都通过 APC 交付（见 [I/O 模型](07-io.md)）。
 
 ## Fiber：用户态协作式线程 ≈ ucontext
 
@@ -358,11 +358,11 @@ int main(void) {
 
 ## 特殊进程类型（简述）
 
-- **受保护进程（PP）/ 轻量受保护进程（PPL）**：Vista 为 DRM（音视频路径）引入 PP；Win8.1 引入 PPL，带"签名者级别"（如 `WinTcb`、`Windows`、`Lsa`、`Antimalware`）。即使管理员也只能以有限权限（如 `PROCESS_QUERY_LIMITED_INFORMATION`、`PROCESS_TERMINATE` 视级别而定）打开它们，不能读写内存/注入代码；可加载的 DLL 必须有相应签名。典型：`csrss.exe`、`smss.exe`、`services.exe`（PPL）、启用 LSA 保护时的 `lsass.exe`、反恶意软件服务（Defender 的 `MsMpEng.exe`）。Linux 中没有直接对应（最接近的是 LSM + `ptrace_scope`/lockdown）。更强的隔离是 VBS 下的 **IUM/Trustlet**（如 `LsaIso.exe`），见 [安全](09-security.md)。
+- **受保护进程（PP）/ 轻量受保护进程（PPL）**：Vista 为 DRM（音视频路径）引入 PP；Win8.1 引入 PPL，带"签名者级别"（如 `WinTcb`、`Windows`、`Lsa`、`Antimalware`）。即使管理员也只能以有限权限（如 `PROCESS_QUERY_LIMITED_INFORMATION`、`PROCESS_TERMINATE` 视级别而定）打开它们，不能读写内存/注入代码；可加载的 DLL 必须有相应签名。典型：`csrss.exe`、`smss.exe`、`services.exe`（PPL）、启用 LSA 保护时的 `lsass.exe`、反恶意软件服务（Defender 的 `MsMpEng.exe`）。Linux 中没有直接对应（最接近的是 LSM + `ptrace_scope`/lockdown）。更强的隔离是 VBS 下的 **IUM/Trustlet**（如 `LsaIso.exe`），见 [安全](11-security.md)。
 - **最小进程（minimal process）**：只有地址空间的空壳，没有 PEB/ntdll/TEB，内核组件用它占地址空间。例子：`Registry`（注册表 hive 缓存）、`Memory Compression`（压缩页存储）。
 - **Pico 进程**：最小进程 + 一个"pico provider"驱动处理其系统调用与异常。WSL1 的 `lxcore.sys` 就是 pico provider，把 Linux 系统调用在 NT 内核上翻译执行（WSL2 则是真 Linux 内核跑在 Hyper-V 虚拟机里）。Pico 进程的概念源自微软研究院的 Drawbridge（库操作系统）项目。
 - **打包应用（UWP/MSIX）**：运行在 AppContainer（低权限 token + 能力 SID）中，受 PLM（Process Lifetime Manager）管理——UWP 应用最小化后可能被挂起（≈ 被 `SIGSTOP` 的 cgroup freezer）乃至终止；有包标识（package identity），文件/注册表虚拟化。传统 Win32 桌面程序打包为 MSIX 后可以不进 AppContainer（full trust）。
-- **Windows 服务**：由 SCM 管理的后台进程，≈ systemd unit，见 [系统机制](10-system-mechanisms.md)。
+- **Windows 服务**：由 SCM 管理的后台进程，≈ systemd unit，见 [服务、日志与诊断](13-services-diagnostics.md#服务与-scm-vs-systemd)。
 
 ## Linux → Windows 速查
 
@@ -380,7 +380,7 @@ int main(void) {
 | `nice` / `setpriority` | `SetPriorityClass` / `SetThreadPriority` | 绝对优先级，非份额 |
 | `sched_setscheduler(SCHED_FIFO)` | `REALTIME_PRIORITY_CLASS` | 需特权 |
 | cgroups v2 | Job 对象 | 内存按 commit 计 |
-| namespaces | Server Silo | 见 12 章 |
+| namespaces | Server Silo | 见 [18](18-virtualization-containers.md) |
 | `prctl(PR_SET_PDEATHSIG)` | Job `KILL_ON_JOB_CLOSE` | |
 | `pthread_kill` | `QueueUserAPC(2)` | |
 | `swapcontext` | `SwitchToFiber` | |

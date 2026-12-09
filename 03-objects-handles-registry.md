@@ -1,4 +1,4 @@
-# 02 对象、句柄与注册表
+# 03 对象、句柄与注册表
 
 Linux 说"一切皆文件"，Windows 说"一切皆对象"。本章讲 Object Manager、HANDLE 与 fd 的异同、对象命名空间，以及取代 `/etc`、`/proc`、`/sys` 的注册表和各种查询接口。
 
@@ -12,7 +12,7 @@ Windows 由执行体的 **Object Manager**（`Ob*`）统一管理内核资源。
 - 安全（每个对象有安全描述符，打开时做访问检查）
 - 生命周期（引用计数 + 句柄计数）
 - 句柄（每进程句柄表）
-- 等待（许多对象是 dispatcher 对象，可以 `WaitForSingleObject`，见 [04 章](04-sync-ipc.md)）
+- 等待（许多对象是 dispatcher 对象，可以 `WaitForSingleObject`，见 [05 章](05-sync-ipc.md)）
 
 **不**统一的部分是操作：没有一个"对所有对象都能 `read`"的接口。事件用 `SetEvent`，进程用 `TerminateProcess`，文件用 `ReadFile`。这与 Linux 正好相反：Linux 的统一点是 I/O 操作，Windows 的统一点是命名/安全/生命周期。
 
@@ -231,7 +231,7 @@ flowchart LR
 
 | Linux | Windows |
 |---|---|
-| `/dev/sda`、`/dev/null` | `\Device\Harddisk0\DR0`、`\Device\Null`（Win32: `\\.\PhysicalDrive0`、`NUL`；磁盘栈见 [存储栈](16-storage-stack.md)） |
+| `/dev/sda`、`/dev/null` | `\Device\Harddisk0\DR0`、`\Device\Null`（Win32: `\\.\PhysicalDrive0`、`NUL`；磁盘栈见 [存储栈](09-storage-stack.md)） |
 | `mount /dev/sda3 /mnt` | 卷挂载由挂载管理器分配盘符 (`\GLOBAL??\X:`) 或 NTFS 挂载点（reparse point） |
 | `/dev/disk/by-uuid/...` | `\GLOBAL??\Volume{GUID}` |
 | `/dev/shm/name` | `\Sessions\N\BaseNamedObjects\name`（section 对象） |
@@ -323,8 +323,8 @@ hive 被系统独占打开，不能直接复制；备份用 `reg save HKLM\SYSTE
 - **持久化**：写操作先写内存 + 日志（`.LOG1/.LOG2`，增量日志，类似 WAL），周期性/关机时 lazy flush 到主文件。崩溃后启动时重放日志。`RegFlushKey` 可强制刷盘（昂贵，一般不要调用）。
 - **事务**：`RegCreateKeyTransacted` / `RegOpenKeyTransacted` + KTM（`CreateTransaction`、`CommitTransaction`）可以把多个注册表修改原子化。注意：同属 KTM 的 TxF（事务 NTFS）已被微软标记为弃用，事务注册表本身仍可用，但用的人不多。
 - **虚拟化**（UAC 引入的兼容机制）：没有 manifest 的 32 位旧程序写 `HKLM\SOFTWARE` 被拒时，会被透明地重定向到 `HKCU\Software\Classes\VirtualStore\MACHINE\SOFTWARE`。类似的还有文件系统虚拟化。
-- **WOW64 重定向**：32 位进程访问 `HKLM\SOFTWARE` 实际看到 `HKLM\SOFTWARE\WOW6432Node`；用 `KEY_WOW64_64KEY` / `KEY_WOW64_32KEY` 显式选择视图（和 `System32`/`SysWOW64` 目录重定向同理，详见 [目录布局、部署与 WOW64](17-layout-deployment-wow64.md)）。
-- **容器**：Windows 容器/MSIX 应用使用注册表差分 hive（differencing hive）做分层，类似 overlayfs（见 [12 章](12-virtualization-containers.md)）。
+- **WOW64 重定向**：32 位进程访问 `HKLM\SOFTWARE` 实际看到 `HKLM\SOFTWARE\WOW6432Node`；用 `KEY_WOW64_64KEY` / `KEY_WOW64_32KEY` 显式选择视图（和 `System32`/`SysWOW64` 目录重定向同理，详见 [多架构](17-architectures.md#注册表重定向)）。
+- **容器**：Windows 容器/MSIX 应用使用注册表差分 hive（differencing hive）做分层，类似 overlayfs（见 [18 章](18-virtualization-containers.md)）。
 
 ### 编程
 
@@ -395,8 +395,8 @@ Windows 没有"把内核状态挂成文件系统"的做法。查询接口分散�
 | CPU 拓扑 | `/sys/devices/system/cpu` | `GetLogicalProcessorInformationEx` |
 | 时序指标 | `/proc` 轮询、`sar` | **性能计数器**（PDH API：`PdhOpenQuery`/`PdhAddEnglishCounter`；工具 `perfmon`、`typeperf`、PowerShell `Get-Counter`） |
 | 设备树 | sysfs、`lsusb`/`lspci` | SetupAPI / CfgMgr32 (`CM_*`)、设备管理器、`pnputil /enum-devices` |
-| 通用管理查询 | 各种 `/proc` 与命令 | **WMI/CIM**：`Get-CimInstance Win32_Process`、`Win32_Service`、`Win32_LogicalDisk`（见 [11 章](11-com-rpc-wmi.md)） |
-| 事件跟踪 | ftrace、perf、tracepoints、eBPF | **ETW**（Event Tracing for Windows）：内核与用户态 provider，`logman`、`wpr`、`xperf`、`tracerpt`（见 [13 章](13-tools-debugging.md)） |
+| 通用管理查询 | 各种 `/proc` 与命令 | **WMI/CIM**：`Get-CimInstance Win32_Process`、`Win32_Service`、`Win32_LogicalDisk`（见 [16 章](16-com-rpc-wmi.md)） |
+| 事件跟踪 | ftrace、perf、tracepoints、eBPF | **ETW**（Event Tracing for Windows）：内核与用户态 provider，`logman`、`wpr`、`xperf`、`tracerpt`（见 [20 章](20-tools-debugging.md)） |
 | 内核日志 | `dmesg`、journald | 事件日志（`Get-WinEvent`、`eventvwr`，本身基于 ETW channel） |
 
 几点说明：

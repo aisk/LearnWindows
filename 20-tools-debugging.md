@@ -1,6 +1,8 @@
-# 13 工具与调试速查
+# 20 工具与调试速查
 
-一张 “Linux 工具 → Windows 工具” 对照表，加上 WinDbg 常用命令、符号、PE 格式、PowerShell 运维等价物，以及开始写 Win32 C 代码前必须知道的几件事。
+一张 “Linux 工具 → Windows 工具” 对照表，加上 WinDbg 常用命令、符号、PE 格式、PowerShell 运维等价物。
+
+编译工具链（MSVC/SDK/WDK、MinGW vs MSVC ABI）与 UTF-8/A/W 等动手前须知见 [Win32 API 约定与编程须知 · 工具链与上手须知](02-api-conventions.md#8-工具链与上手须知)。
 
 ## 1. 工具映射总表
 
@@ -14,9 +16,9 @@
 | `lsof` | **`handle.exe`**（Sysinternals）、Process Explorer 下方句柄窗格、Resource Monitor（`resmon`）“Associated Handles” | `handle -p 1234`，`handle C:\foo.txt` 找谁占用文件 |
 | `lsof -i` / `ss -tlnp` / `netstat` | `netstat -abno`、`Get-NetTCPConnection`、**TCPView**、`resmon` 网络页 | |
 | `/proc/PID/maps`, `pmap` | **VMMap**（Sysinternals）、WinDbg `!address`、`!vadump` | |
-| `free` / `/proc/meminfo` / `vmstat` | **RAMMap**、Task Manager 性能页、`Get-Counter '\Memory\*'`、`perfmon` | RAMMap 展示 standby/modified list、文件缓存（见 [内存](05-memory.md)） |
+| `free` / `/proc/meminfo` / `vmstat` | **RAMMap**、Task Manager 性能页、`Get-Counter '\Memory\*'`、`perfmon` | RAMMap 展示 standby/modified list、文件缓存（见 [内存](06-memory.md)） |
 | `iostat` / `iotop` | `resmon` 磁盘页、`perfmon` PhysicalDisk 计数器、WPA Disk I/O | |
-| `perf record/report`, `perf top` | **WPR** 录制 + **WPA** 分析（Windows Performance Toolkit）；`xperf`（旧 CLI） | ETW 是 perf + ftrace + tracepoints 的统一体（见 [系统机制](10-system-mechanisms.md)） |
+| `perf record/report`, `perf top` | **WPR** 录制 + **WPA** 分析（Windows Performance Toolkit）；`xperf`（旧 CLI） | ETW 是 perf + ftrace + tracepoints 的统一体（见 [服务、日志与诊断](13-services-diagnostics.md)） |
 | `ftrace` / `bpftrace` / eBPF | ETW + TraceLogging；**eBPF for Windows**（实验性，微软开源项目）；DTrace for Windows（`dtrace.exe`，Win10 1903 引入、当前版本要求 2004+（以官方文档为准），需单独安装并 `bcdedit /set dtrace on`） | |
 | `gdb` | **WinDbg**（新版即原 “WinDbg Preview”）、`cdb`（控制台）、`ntsd`、Visual Studio 调试器、`lldb`/`gdb`（MinGW 程序） | |
 | `kgdb` / `kdump` / `crash` | 内核调试 **KDNET**（网络）/ 串口 / USB / 1394；**local kd**（`windbg -kl`，只读本机内核）；**LiveKd**（Sysinternals，基于快照的本机内核调试） | 崩溃转储：`MEMORY.DMP` + `!analyze -v` |
@@ -43,7 +45,7 @@
 | | ELF | PE/COFF |
 |---|---|---|
 | 头部 | ELF header → program headers（segments）+ section headers | `MZ` DOS stub → `PE\0\0` → COFF File Header → Optional Header（含 **Data Directories**）→ Section Table |
-| 加载单位 | `PT_LOAD` segment | section（`.text`、`.rdata`、`.data`、`.pdata`、`.rsrc`、`.reloc`），按 `SectionAlignment` 映射为 image section（见 [内存](05-memory.md)） |
+| 加载单位 | `PT_LOAD` segment | section（`.text`、`.rdata`、`.data`、`.pdata`、`.rsrc`、`.reloc`），按 `SectionAlignment` 映射为 image section（见 [内存](06-memory.md)） |
 | 动态链接 | `.dynamic`、`DT_NEEDED`、PLT/GOT，**按符号名全局搜索** | Import Directory：**每个导入都绑定到具体 DLL 名**（两级命名空间），IAT；导出表按名字或序号（ordinal） |
 | 延迟绑定 | lazy PLT | delay-load imports（`/DELAYLOAD`） |
 | 位置无关 | PIC/PIE，GOT 间接 | 首选基址 + `.reloc` 基址重定位；ASLR 时 loader 打补丁（x64 代码大量 RIP 相对，重定位少） |
@@ -137,14 +139,14 @@ set _NT_SYMBOL_PATH=srv*C:\Symbols*https://msdl.microsoft.com/download/symbols
 | `.process /i <eprocess>; g` → `.reload /user` | 切换到某进程上下文（看其用户态；`/i` 仅限活动内核调试，转储里用 `.process /p /r <eprocess>`） |
 | `!thread <addr>` | 线程状态、等待对象、栈 |
 | `!handle 0 3 <eprocess>` | 指定进程的句柄 |
-| `!object \BaseNamedObjects` / `!object <addr>` | 对象管理器命名空间 / 对象头（见 [对象与句柄](02-objects-handles-registry.md)） |
+| `!object \BaseNamedObjects` / `!object <addr>` | 对象管理器命名空间 / 对象头（见 [对象与句柄](03-objects-handles-registry.md)） |
 | `dt nt!_EPROCESS <addr>` / `dt nt!_EPROCESS -r1 ImageFileName` | 内核结构布局（字段名随版本变，**用 dt 看，不要硬编码偏移**） |
 | `!pte <va>` / `!vtop` | 页表项 / 虚拟→物理 |
-| `!irp <addr>` / `!devobj` / `!drvobj \Driver\Disk 2` / `!devstack` | I/O 管理器结构（见 [I/O](06-io.md)） |
+| `!irp <addr>` / `!devobj` / `!drvobj \Driver\Disk 2` / `!devstack` | I/O 管理器结构（见 [I/O](07-io.md)） |
 | `!locks` / `!running -it` / `!ready` | 锁、各 CPU 正在运行/就绪的线程 |
 | `!poolused` / `!pool <addr>` / `!vm` | 内核池按 tag 统计 / 地址属于哪个池块 / 内存概况 |
 | `!analyze -v` | **崩溃分析第一步**：bugcheck 码、出错栈、疑似模块 |
-| `!token` / `!sd` / `!acl` | 安全对象（见 [安全](09-security.md)） |
+| `!token` / `!sd` / `!acl` | 安全对象（见 [安全](11-security.md)） |
 | `dx -g @$cursession.Processes.Select(p => new {Name=p.Name, Id=p.Id})` | 数据模型表格查询 |
 
 ### 内核调试配置
@@ -229,70 +231,14 @@ PowerShell 管道传的是 **.NET 对象**而非文本，所以 `grep/awk/cut` �
 | `uptime` | `(Get-CimInstance Win32_OperatingSystem).LastBootUpTime` |
 | `sha256sum` | `Get-FileHash -Algorithm SHA256` |
 | `tar` / `zip` | Windows 自带 `tar.exe`（bsdtar）；`Compress-Archive` / `Expand-Archive` |
-| `apt install` | `winget install`（另有 Chocolatey、Scoop；见 [目录布局、部署与 WOW64](17-layout-deployment-wow64.md)） |
+| `apt install` | `winget install`（另有 Chocolatey、Scoop；见 [目录布局与软件部署](19-layout-deployment.md)） |
 | `xargs` / for 循环 | `ForEach-Object`（`%`），PS 7: `ForEach-Object -Parallel` |
 | `jq` | `ConvertFrom-Json` / `ConvertTo-Json` |
-
-## 8. 上手编程必知
-
-### 工具链
-
-- **MSVC**：`cl.exe`（编译器）、`link.exe`、`lib.exe`、`dumpbin`、`nmake`；通过 Visual Studio 或 “Build Tools for Visual Studio” 安装。必须在 **Developer Command Prompt / Developer PowerShell** 中使用（或运行 `vcvars64.bat`），它设置 `INCLUDE`/`LIB`/`PATH`。CMake + Ninja 同样可用，VS Code 的 CMake Tools 会自动找环境。
-
-```
-cl /nologo /W4 /O2 /Zi /utf-8 hello.c /link /DEBUG user32.lib
-:: /MD = dynamic CRT (ucrtbase.dll + vcruntime140.dll), /MT = static CRT
-:: /utf-8 = source & execution charset UTF-8 (otherwise source is read in the system ANSI code page)
-```
-
-- **Windows SDK**：头文件（`windows.h` 等）、import libraries（`kernel32.lib`…）、`midl`、`signtool`、`mt.exe`（manifest 工具）、WinDbg/调试工具（可选组件）、Windows Performance Toolkit。
-- **WDK**（Windows Driver Kit）：驱动开发头文件（`ntddk.h`、`wdm.h`、`wdf.h`）、KMDF/UMDF，与 VS 集成；也提供 `ntifs.h` 中不少 NT 内部声明。
-- **phnt**（System Informer 项目维护的 NT 未公开头文件集）：调用 `Nt*` 原生 API 时比自己声明可靠。
-- **vcpkg**：微软的 C/C++ 包管理器（≈ apt 的 `-dev` 包 + pkg-config），manifest 模式（`vcpkg.json`）+ CMake toolchain 文件集成。也可用 Conan。
-- **Rust**：`windows` / `windows-sys` crate（由 win32metadata 自动生成全部 Win32/COM/WinRT 绑定）。
-
-### MinGW vs MSVC：ABI 不兼容
-
-| | MSVC | MinGW-w64 (GCC) | clang |
-|---|---|---|---|
-| C ABI（x64 调用约定） | Microsoft x64 | 相同 | `clang-cl` 兼容 MSVC；`x86_64-w64-mingw32` 目标兼容 MinGW |
-| C++ ABI（name mangling、vtable、异常） | MSVC | Itanium（GCC 风格），**与 MSVC 不兼容** | 取决于 target |
-| CRT | UCRT（`ucrtbase.dll`）+ vcruntime | 历史上 `msvcrt.dll`，新版可选 UCRT | |
-| 调试信息 | PDB | DWARF（WinDbg 读不了，用 gdb） | 两者皆可 |
-| 适用 | 官方工具链，驱动必须用 | 移植 POSIX 代码（配合 MSYS2） | 跨平台构建 |
-
-规则：**跨编译器只用 C 接口**（或 COM）。C++ 类、STL 对象、跨 CRT 的 `malloc`/`free`、`FILE*` 都不能跨 DLL 边界混用（不同 CRT 有各自的堆）。另外 `long` 在 Windows x64 是 **32 位**（LLP64），Linux 是 64 位（LP64）——移植时第一大坑。
-
-### 字符串：UTF-16、`wchar_t` 与 A/W 双 API
-
-- NT 内核内部字符串是 **UTF-16LE**（`UNICODE_STRING`：长度 + 缓冲，**不保证** NUL 结尾）。Windows 上 `wchar_t` 是 **16 位**（Linux 是 32 位 UTF-32）。
-- 几乎所有带字符串参数的 Win32 API 都有两个版本：`CreateFileA`（“ANSI”，即当前 **ACP 代码页**，如简体中文系统的 936/GBK）和 `CreateFileW`（UTF-16）。`CreateFile` 是宏，按是否定义 `UNICODE` 选择。`A` 版本内部只是转换后调用 `W` 版本。
-- 推荐做法：**内部用 UTF-8，边界上用 `MultiByteToWideChar(CP_UTF8, ...)` / `WideCharToMultiByte` 转换后调 `W` API**；或者全程 `wchar_t` + `W` API；不要依赖 ACP（`TCHAR`/`_T()` 是 Win9x 时代遗物）。
-- **UTF-8 代码页 manifest**（Windows 10 1903+）：在应用 manifest 中声明
-
-```xml
-<application xmlns="urn:schemas-microsoft-com:asm.v3">
-  <windowsSettings>
-    <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
-  </windowsSettings>
-</application>
-```
-
-  则该进程的 ACP 变为 65001，`A` 版 API 与 CRT 的 `fopen` 等接受 UTF-8，大大简化 POSIX 代码移植（`mt.exe -manifest app.manifest -outputresource:app.exe;#1` 嵌入，或 CMake 直接把 `.manifest` 加入源文件列表）。控制台输出还需 `SetConsoleOutputCP(CP_UTF8)`（代码页细节见 [控制台与终端](14-console-terminal.md)）。系统级的 “Beta: 使用 Unicode UTF-8 提供全球语言支持” 开关会改变全部进程的 ACP，可能破坏老程序，不建议依赖。
-- 路径：`MAX_PATH`=260 的限制可通过 `\\?\` 前缀或 manifest `longPathAware` + 注册表 `LongPathsEnabled=1` 解除；路径大小写不敏感但保留大小写（NTFS 可按目录开启大小写敏感，见 [文件系统](07-filesystem-cache.md)）。
-
-### 其它入门坑
-
-- 错误处理：Win32 API 返回 `BOOL`/`HANDLE`，失败后立即 `GetLastError()`（≈ `errno`）；注意 `CreateFile` 失败返回 `INVALID_HANDLE_VALUE`（-1）而 `CreateThread`/`OpenProcess` 失败返回 `NULL`。NT API 返回 `NTSTATUS`，COM 返回 `HRESULT`——三套错误码（`RtlNtStatusToDosError`、`HRESULT_FROM_WIN32` 互转）。格式化：`FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM ...)`。
-- 入口点：控制台程序 `main`/`wmain`（`/SUBSYSTEM:CONSOLE`），GUI 程序 `WinMain`/`wWinMain`（`/SUBSYSTEM:WINDOWS`，不分配控制台）。
-- 没有 `fork`；用 `CreateProcess`，命令行是**一个字符串**，由被调程序自己解析（引号转义规则见 `CommandLineToArgvW`）。
-- 句柄要 `CloseHandle`；但 `HMODULE`（`FreeLibrary`）、`HKEY`（`RegCloseKey`）、GDI 对象、`FindFirstFile`（`FindClose`）、socket（`closesocket`）各有专门的关闭函数。WIL（`wil::unique_handle` 等）提供 RAII。
-- Winsock 需 `WSAStartup`；COM 需 `CoInitializeEx`（见 [COM](11-com-rpc-wmi.md)）。
 
 ## 延伸阅读
 
 - Windows Internals 7th Part 1, Ch.1 “Concepts and tools” — 调试工具、符号、内核调试、Sysinternals、WDK/SDK
 - Windows Internals 7th Part 2, Ch.10 “Management, diagnostics, and tracing” — ETW、DTrace、WER、事件日志
-- Windows 10 System Programming Part 1, Ch.1 “Foundations” — 字符串、A/W API、错误处理、工具链；Ch.2 “Objects and Handles”
-- Microsoft Learn：“Debugging Tools for Windows”、“Time Travel Debugging overview”、“Use UTF-8 code pages in Windows apps”、“PE Format”
-- 同系列：[架构](01-architecture.md)、[系统机制（ETW）](10-system-mechanisms.md)
+- Windows 10 System Programming Part 1, Ch.2 “Objects and Handles”
+- Microsoft Learn：“Debugging Tools for Windows”、“Time Travel Debugging overview”、“PE Format”
+- 同系列：[架构](01-architecture.md)、[API 约定与编程须知](02-api-conventions.md)、[服务、日志与诊断（ETW）](13-services-diagnostics.md)

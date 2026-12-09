@@ -1,4 +1,4 @@
-# 05 内存管理
+# 06 内存管理
 
 Windows 内存管理器（Mm）和 Linux mm 解决同样的问题，但核心记账模型不同：**Windows 没有 overcommit**，"保留/提交" 是 API 层面的一等概念。理解 commit charge 就理解了一大半。
 
@@ -14,9 +14,9 @@ Windows 内存管理器（Mm）和 Linux mm 解决同样的问题，但核心记
 要点：
 
 - 每个进程有 PEB（进程环境块，≈ 用户态可见的进程描述），每个线程有 TEB（x64 上 `gs` 段基址指向它，`gs:[0x30]` 是 TEB 自指针；≈ TLS 块 + `fs`/`gs` base）。
-- 32 位程序跑在 [WOW64](17-layout-deployment-wow64.md) 下：带 `/LARGEADDRESSAWARE` 链接标志可用满 4 GB，否则 2 GB。
+- 32 位程序跑在 [WOW64](17-architectures.md#wow6464-位系统上的-32-位程序) 下：带 `/LARGEADDRESSAWARE` 链接标志可用满 4 GB，否则 2 GB。
 - **分配粒度 64 KB，页大小 4 KB**。`VirtualAlloc` 保留的起始地址按 64 KB 对齐，`MapViewOfFile` 的文件偏移必须是 64 KB 的倍数——Linux `mmap` 只要求页对齐，移植时常踩坑。用 `GetSystemInfo` 的 `dwAllocationGranularity` / `dwPageSize` 查询。
-- 内核与用户态的 KVA Shadow（≈ KPTI）在 Meltdown 后引入，见 [系统机制](10-system-mechanisms.md)。
+- 内核与用户态的 KVA Shadow（≈ KPTI）在 Meltdown 后引入。
 
 ## 页面三态：free / reserved / committed
 
@@ -175,11 +175,11 @@ Windows 10 起，被裁剪的私有页在写入 pagefile 之前先**压缩**到�
 - `C:\pagefile.sys`（可多个，最多 16 个），存放被换出的私有页和 pagefile-backed section 的页。`swapfile.sys` 用于 UWP 应用的整体换出。
 - 只有**私有页**（和 pagefile-backed section）进 pagefile；映射文件、映像的干净页直接丢弃，下次从原文件读回——与 Linux 匿名页走 swap、文件页走 page cache 回收一致。
 - 设置：系统属性 → 高级 → 性能 → 虚拟内存；或 `Win32_PageFileSetting`（WMI）。计数器 `\Paging File(*)\% Usage`。
-- 崩溃转储依赖 pagefile（或专用 dump file）存放 kernel dump，见 [工具与调试](13-tools-debugging.md)。
+- 崩溃转储依赖 pagefile（或专用 dump file）存放 kernel dump，见 [工具与调试](20-tools-debugging.md)。
 
 ## Section 对象：CreateFileMapping / MapViewOfFile vs mmap
 
-Windows 的"共享内存"和"内存映射文件"统一为 **section 对象**（Win32 叫 file mapping object），是有名字、有 ACL 的内核对象（见 [对象与句柄](02-objects-handles-registry.md)）。
+Windows 的"共享内存"和"内存映射文件"统一为 **section 对象**（Win32 叫 file mapping object），是有名字、有 ACL 的内核对象（见 [对象与句柄](03-objects-handles-registry.md)）。
 
 ```c
 // File-backed mapping (≈ mmap(fd, MAP_SHARED))
@@ -259,7 +259,7 @@ Section 的共享通过 **prototype PTE** 实现：多个进程的 PTE 指向 se
 
 ## 安全缓解：ASLR / DEP / CFG
 
-简述，详见 [安全](09-security.md)：
+简述，详见 [安全](11-security.md)：
 
 - **ASLR**：映像 per-boot 随机；堆、栈、PEB/TEB per-process 随机。`/DYNAMICBASE`、`/HIGHENTROPYVA`（64 位高熵）。
 - **DEP** = NX：x64 进程总是开启；`/NXCOMPAT`。
@@ -292,5 +292,5 @@ Linux 心智模型迁移一句话：把 "RSS + overcommit + OOM killer + page ca
 
 - Windows Internals 7th Part 1, Ch.5 Memory management（地址空间布局、VAD、commit、工作集、页列表、内存压缩、page combining、堆）
 - Windows Internals 7th Part 1, Ch.3（minimal process / Memory Compression 进程）
-- Windows Internals 7th Part 2, Ch.11 Caching and file systems（系统缓存与 cache manager，对照 [文件系统与缓存](07-filesystem-cache.md)）
+- Windows Internals 7th Part 2, Ch.11 Caching and file systems（系统缓存与 cache manager，对照 [文件系统与缓存](08-filesystem-cache.md)）
 - Windows 10 System Programming Part 1, Ch.12 Memory fundamentals

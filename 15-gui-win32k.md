@@ -41,13 +41,13 @@
 | 生命周期 | 线程退出 → 其窗口全部销毁 | 连接断开 → 资源释放 | |
 | 事件队列 | **每线程**一个消息队列 | 每连接一个事件队列 | |
 
-- **HWND 不是内核对象句柄**：不在进程句柄表里，不能 `CloseHandle`、`WaitForSingleObject`，没有 ACL（保护靠桌面边界 + UIPI）。它是 win32k USER 句柄表的索引加一个复用计数，值在 64 位系统上也只用低 32 位，因此 32/64 位进程之间可以互传 HWND。GDI 对象（`HDC`、`HBITMAP`、`HFONT`）在另一张 GDI 句柄表里，按进程隔离。对象分类见 [对象与句柄](02-objects-handles-registry.md)。
+- **HWND 不是内核对象句柄**：不在进程句柄表里，不能 `CloseHandle`、`WaitForSingleObject`，没有 ACL（保护靠桌面边界 + UIPI）。它是 win32k USER 句柄表的索引加一个复用计数，值在 64 位系统上也只用低 32 位，因此 32/64 位进程之间可以互传 HWND。GDI 对象（`HDC`、`HBITMAP`、`HFONT`）在另一张 GDI 句柄表里，按进程隔离。对象分类见 [对象与句柄](03-objects-handles-registry.md)。
 - 配额：每进程 USER 对象和 GDI 对象默认上限各约 10,000（注册表 `USERProcessHandleQuota` / `GDIProcessHandleQuota`），会话总量也有上限。泄漏 GDI 对象会让界面出现"画不出来"的诡异故障；任务管理器"详细信息"页可加 "USER 对象" / "GDI 对象" 列。
 - `DestroyWindow` 只能在拥有该窗口的线程调用；跨线程关窗口应 `PostMessage(hwnd, WM_CLOSE, 0, 0)`。
 
 ### GUI 线程转换与消息队列的惰性创建
 
-新线程起初是普通线程，没有消息队列。**第一次发起 win32k syscall**（几乎任何 USER/GDI 调用）时，内核把它"转换为 GUI 线程"：切换到 shadow 服务表、换更大的内核栈、在 win32k 里分配 per-thread 结构（`THREADINFO`，含消息队列与输入状态）；进程首次转换时也会分配 per-process 结构。参见 [进程与线程](03-process-thread.md) 里的 `W32THREAD`/`W32PROCESS`。
+新线程起初是普通线程，没有消息队列。**第一次发起 win32k syscall**（几乎任何 USER/GDI 调用）时，内核把它"转换为 GUI 线程"：切换到 shadow 服务表、换更大的内核栈、在 win32k 里分配 per-thread 结构（`THREADINFO`，含消息队列与输入状态）；进程首次转换时也会分配 per-process 结构。参见 [进程与线程](04-process-thread.md) 里的 `W32THREAD`/`W32PROCESS`。
 
 实际后果：
 
@@ -82,7 +82,7 @@ while ((r = GetMessageW(&msg, NULL, 0, 0)) != 0) {
 ```
 
 - `GetMessage` 阻塞直到有消息，收到 `WM_QUIT` 返回 0。`PeekMessage(..., PM_REMOVE)` 非阻塞，游戏循环常用。
-- `DispatchMessage` 只是根据 `msg.hwnd` 找到窗口类的 `WndProc` 并调用——**WndProc 总是在拥有窗口的线程上执行**。这就是 STA 的基础：只要对象的调用都变成发往某个窗口的消息，它就天然串行在一个线程上（见 [COM](11-com-rpc-wmi.md)）。
+- `DispatchMessage` 只是根据 `msg.hwnd` 找到窗口类的 `WndProc` 并调用——**WndProc 总是在拥有窗口的线程上执行**。这就是 STA 的基础：只要对象的调用都变成发往某个窗口的消息，它就天然串行在一个线程上（见 [COM](16-com-rpc-wmi.md)）。
 - `GetMessage` 取消息的大致优先级：**先处理所有挂起的 sent 消息（直接调 WndProc，不经循环返回）** → posted 消息 → 输入消息 → `WM_PAINT` → `WM_TIMER`（`WM_QUIT` 也是"标志位"式的，在投递队列取空后才返回）。`WM_PAINT`、`WM_TIMER` 不是真的排在队列里，而是队列上的状态位，在队列空时"合成"出来，因此天然合并、天然低优先级。
 - 消息有两个指针宽度的参数 `WPARAM`/`LPARAM`。系统定义消息在 `WM_USER` 以下；私有消息用 `WM_APP` 起的范围（`WM_USER` 范围会和控件自定义消息冲突）；跨进程约定用 `RegisterWindowMessage`。
 - 投递队列有上限（默认每队列约 10,000 条，注册表 `USERPostMessageLimit`），满了 `PostMessage` 返回失败——别拿它当无界队列。
@@ -125,7 +125,7 @@ sequenceDiagram
 Linux 的事件循环把一切都变成 fd 丢进 `epoll`；Windows GUI 线程的"万能等待"是 **`MsgWaitForMultipleObjectsEx`**：同时等最多 `MAXIMUM_WAIT_OBJECTS - 1`（63）个内核对象 **和** 本线程消息队列。返回 `WAIT_OBJECT_0 + nCount` 表示有消息。
 
 - 务必带 `MWMO_INPUTAVAILABLE`：否则它只对**上次检查以来新到达**的消息唤醒；如果你上一轮 `PeekMessage` 没取干净，剩下的消息不会唤醒你，循环就"卡住"了。
-- `MWMO_ALERTABLE` 让它也执行 APC（配合 `ReadFileEx` 之类的完成例程，见 [I/O](06-io.md)）。
+- `MWMO_ALERTABLE` 让它也执行 APC（配合 `ReadFileEx` 之类的完成例程，见 [I/O](07-io.md)）。
 - 需要等 I/O 时，更常见的做法是：I/O 在线程池/IOCP 上完成，完成回调 `PostMessage` 回 UI 线程——即"后台线程干活，UI 线程只泵消息"。
 - COM STA 线程里阻塞等待应使用 `CoWaitForMultipleHandles`（内部泵消息并处理 COM 重入规则）。
 
@@ -218,7 +218,7 @@ done:
 
 ### WM_TIMER
 
-`SetTimer` 的计时器不是内核定时器对象：到期时只是在队列上置一个位，由 `GetMessage` 在没有其他消息时合成 `WM_TIMER`。所以它低优先级、会合并（多次到期只给一条）、最小间隔被钳到 `USER_TIMER_MINIMUM`（10 ms）、精度受系统时钟分辨率影响。`SetCoalescableTimer`（Win8+）允许系统为省电合并唤醒。要精确定时或无窗口线程，用 waitable timer / 线程池定时器（见 [同步与 IPC](04-sync-ipc.md)）。
+`SetTimer` 的计时器不是内核定时器对象：到期时只是在队列上置一个位，由 `GetMessage` 在没有其他消息时合成 `WM_TIMER`。所以它低优先级、会合并（多次到期只给一条）、最小间隔被钳到 `USER_TIMER_MINIMUM`（10 ms）、精度受系统时钟分辨率影响。`SetCoalescableTimer`（Win8+）允许系统为省电合并唤醒。要精确定时或无窗口线程，用 waitable timer / 线程池定时器（见 [同步与 IPC](05-sync-ipc.md)）。
 
 ## "未响应"：挂起窗口检测与 ghost 窗口
 
@@ -228,18 +228,18 @@ UI 线程只要不回到消息循环，窗口就不重绘、不响应输入。�
 - `SendMessageTimeout(SMTO_ABORTIFHUNG)` 对这样的窗口立即失败；Explorer、任务栏广播都靠它避免被拖死。
 - 排查：任务管理器 "分析等待链"（Wait Chain Traversal）、Process Explorer 看 UI 线程栈、WinDbg `~0k`；ETW/WPA 有 UI Delay 分析（`Microsoft-Windows-Win32k` provider）。
 
-规则只有一条：**UI 线程永不阻塞**——网络、磁盘、跨进程调用都丢到后台线程，结果 `PostMessage` 回来。这同样适用于 STA 线程（[COM](11-com-rpc-wmi.md)）：一个不泵消息的 STA 会让所有跨套间调用挂住。
+规则只有一条：**UI 线程永不阻塞**——网络、磁盘、跨进程调用都丢到后台线程，结果 `PostMessage` 回来。这同样适用于 STA 线程（[COM](16-com-rpc-wmi.md)）：一个不泵消息的 STA 会让所有跨套间调用挂住。
 
 ## 输入模型、焦点与前台锁
 
 - **RIT（raw input thread）**：win32k 中的线程（宿主 csrss），从键盘/鼠标类驱动读取输入，判断目标：键盘按**焦点窗口**，鼠标按**捕获窗口**或光标下的窗口；然后把消息放入目标窗口所属线程的输入队列。系统热键（Ctrl+Alt+Del 即 SAS）在这里截获，只通知 winlogon。
 - **每线程输入状态**：焦点窗口、活动窗口、捕获、键盘状态（`GetKeyState`）都是**每线程**（更准确地说，每个"输入队列"）的。`GetKeyState` 返回的是"当前处理到的那条消息时刻"的状态，`GetAsyncKeyState` 才是实时的。`AttachThreadInput` 可以让两个线程共享输入状态——这是很多"抢焦点"黑魔法和莫名卡顿的来源，避免使用。
-- **前台窗口**是全系统唯一的，它所在线程得到更高的调度量子增强（见 [进程与线程](03-process-thread.md)）。为了防止后台程序抢焦点，`SetForegroundWindow` 只有在满足条件时才生效，例如：调用进程本身就是前台进程、由前台进程启动、收到了最近一次输入事件、前台进程调用了 `AllowSetForegroundWindow` 授权、或处于调试中等（完整规则见官方文档）；否则只会让任务栏按钮闪烁。前台锁超时 `ForegroundLockTimeout` 可配置，`LockSetForegroundWindow` 可显式锁定。
+- **前台窗口**是全系统唯一的，它所在线程得到更高的调度量子增强（见 [进程与线程](04-process-thread.md)）。为了防止后台程序抢焦点，`SetForegroundWindow` 只有在满足条件时才生效，例如：调用进程本身就是前台进程、由前台进程启动、收到了最近一次输入事件、前台进程调用了 `AllowSetForegroundWindow` 授权、或处于调试中等（完整规则见官方文档）；否则只会让任务栏按钮闪烁。前台锁超时 `ForegroundLockTimeout` 可配置，`LockSetForegroundWindow` 可显式锁定。
 - **Raw Input API**（`RegisterRawInputDevices` + `WM_INPUT`）给游戏、HID 设备读取未加工输入；低级钩子见下文。
 
 ### UIPI：完整性级别对消息的过滤
 
-Vista 起 **UIPI**（User Interface Privilege Isolation）按发送方进程的完整性级别（IL，见 [安全](09-security.md)）过滤：低 IL 进程不能向高 IL 进程的窗口 `SendMessage`/`PostMessage` 大多数消息（只放行少数无害消息）、不能对其 `SetWindowsHookEx`、不能用 `SendInput` 驱动它（被静默过滤，返回值和 `GetLastError` 都不提示）。
+Vista 起 **UIPI**（User Interface Privilege Isolation）按发送方进程的完整性级别（IL，见 [安全](11-security.md)）过滤：低 IL 进程不能向高 IL 进程的窗口 `SendMessage`/`PostMessage` 大多数消息（只放行少数无害消息）、不能对其 `SetWindowsHookEx`、不能用 `SendInput` 驱动它（被静默过滤，返回值和 `GetLastError` 都不提示）。
 
 - 接收方可以用 `ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, NULL)` 为特定消息开口子（例如管理员进程接收普通进程的 `WM_COPYDATA`、拖放相关消息）。
 - 辅助技术（读屏、远程控制）需要 manifest 中 `uiAccess="true"`，且程序须签名并安装在 `Program Files`/`System32` 等受保护位置，才能绕过 UIPI。
@@ -288,7 +288,7 @@ DPI 感知级别：unaware（DWM 位图拉伸，发糊）→ system aware → pe
 - 服务运行在 **Session 0**，非交互窗口站（如 `Service-0x0-3e7$`，即 LocalSystem 的 LUID），没有显示器、没有用户输入。服务仍然**可以**创建窗口和消息循环——隐藏窗口、message-only 窗口、STA 线程都正常工作——只是没人看得见。"交互式服务"（`SERVICE_INTERACTIVE_PROCESS`）在 Vista 后基本失效，Interactive Services Detection 服务也已在 Win10 中被移除（具体版本以官方文档为准）。
 - 服务想给用户显示东西：在用户会话中启动一个代理进程（`WTSQueryUserToken` + `CreateProcessAsUser`，目标 `lpDesktop = L"winsta0\\default"`），两边用命名管道/RPC 通信；简单提示可用 `WTSSendMessage`。
 - 服务接收通知的正确方式不需要窗口：`RegisterServiceCtrlHandlerEx` 的 handler 会收到 `SERVICE_CONTROL_DEVICEEVENT`、`SERVICE_CONTROL_POWEREVENT`、`SERVICE_CONTROL_SESSIONCHANGE`（配合 `RegisterDeviceNotification` 传服务状态句柄、`RegisterPowerSettingNotification`）。普通后台进程则可以用 `CM_Register_Notification`（Win8+）这种回调式 API 代替窗口。
-- 见 [系统机制](10-system-mechanisms.md) 的服务一节、[控制台与终端](14-console-terminal.md)（控制台程序的窗口其实属于 conhost / Windows Terminal，不属于你的进程）。
+- 见 [服务、日志与诊断](13-services-diagnostics.md#服务与-scm-vs-systemd) 的服务一节、[控制台与终端](14-console-terminal.md)（控制台程序的窗口其实属于 conhost / Windows Terminal，不属于你的进程）。
 
 ## 对照表：X11 / Wayland / 事件循环 → Windows
 
@@ -329,4 +329,4 @@ DPI 感知级别：unaware（DWM 位图拉伸，发糊）→ system aware → pe
 - Windows Internals 7th Part 1, Ch.4 Threads（GUI 线程、前台进程的量子提升）；Ch.7 Security（完整性级别与 UIPI、AppContainer）
 - Windows Internals 7th Part 2, Ch.8 System mechanisms（系统服务分派、shadow 服务表）
 - Microsoft Learn："About Messages and Message Queues"、"Window Features"（message-only windows）、`MsgWaitForMultipleObjectsEx`、`SetForegroundWindow`、`SetWindowsHookEx`、"High DPI Desktop Application Development on Windows"
-- 本书相关章节：[架构](01-architecture.md)、[同步与 IPC](04-sync-ipc.md)、[安全](09-security.md)、[COM/RPC/WMI](11-com-rpc-wmi.md)
+- 本书相关章节：[架构](01-architecture.md)、[同步与 IPC](05-sync-ipc.md)、[安全](11-security.md)、[COM/RPC/WMI](16-com-rpc-wmi.md)
