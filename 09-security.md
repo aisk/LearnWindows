@@ -16,7 +16,7 @@ Linux 的安全模型核心是 "cred 里的 uid/gid + inode 的 rwx 位 + capabi
 
 关键差异先说在前面：
 
-- **Linux 的权限检查是在每次 syscall 上做的**（`open` 检查一次，但 `chmod` 后已打开的 fd 不受影响，这一点两者一样）。**Windows 只在打开 handle 时做一次访问检查**，结果是一个 granted access mask，存进 handle table 项（见 [对象与句柄](02-objects-handles-registry.md)）。之后 `ReadFile`/`WriteFile` 只比对 handle 的 access mask，不再看 ACL。
+- **文件这一点两者相同**：Linux 在 `open` 时检查一次，之后 `chmod` 不影响已打开的 fd。**但 Windows 把它推广到所有对象**：只在打开 handle 时做一次访问检查，结果是一个 granted access mask，存进 handle table 项（见 [对象与句柄](02-objects-handles-registry.md)）；之后 `ReadFile`/`WriteFile`/`SetEvent`/`TerminateProcess` 等只比对 handle 的 access mask，不再看 ACL。Linux 里 `kill`、`ptrace` 这类针对进程的操作则是每次调用时现场检查。
 - **Windows 的安全模型覆盖所有命名/可共享内核对象**：文件、注册表键、进程、线程、事件、section、job、服务、窗口站/桌面……都有 security descriptor。Linux 里进程间的 "访问" 是靠 ptrace 规则、signal 规则、各自 ad-hoc 地检查。
 - 没有 "uid 0 绕过一切" 的概念。管理员也是靠特权（privilege）和 ACL 里写了 Administrators 组才能干事；SYSTEM 也会被 ACL 拒绝（例如 protected process、TrustedInstaller 拥有的文件）。
 
@@ -50,7 +50,7 @@ OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hTok);
 TOKEN_ELEVATION elev; DWORD len;
 GetTokenInformation(hTok, TokenElevation, &elev, sizeof(elev), &len);
 
-BYTE buf[64];
+ULONG_PTR buf[16];  // pointer-aligned buffer for TOKEN_MANDATORY_LABEL + SID
 GetTokenInformation(hTok, TokenIntegrityLevel, buf, sizeof(buf), &len);
 PTOKEN_MANDATORY_LABEL tml = (PTOKEN_MANDATORY_LABEL)buf;
 DWORD rid = *GetSidSubAuthority(tml->Label.Sid,
@@ -67,7 +67,7 @@ CloseHandle(hTok);
 SID（Security Identifier）是变长结构：`S-1-<IdentifierAuthority>-<SubAuthority1>-...-<RID>`。
 
 - 本地/域账户：`S-1-5-21-<机器或域的三段随机数>-<RID>`。RID 500 = Administrator，501 = Guest，普通用户从 1000 起（和 Linux uid 从 1000 起巧合地相似）。
-- **SID 在全局（跨机器/域）唯一**，而 uid 只在一台机器（或一个 NSS 域）内有意义。所以 Windows 没有 "两台机器 uid 不一致导致 NFS 权限错乱" 这类问题，但也意味着 "用户名相同 ≠ 同一用户"。
+- **SID 设计上全局（跨机器/域）唯一**（克隆系统镜像可能导致机器 SID 重复，但域账户 SID 由域分配，不受影响），而 uid 只在一台机器（或一个 NSS 域）内有意义。所以 Windows 没有 "两台机器 uid 不一致导致 NFS 权限错乱" 这类问题，但也意味着 "用户名相同 ≠ 同一用户"。
 - **用户和组在同一个 SID 命名空间里**，ACE 里放用户还是组没有区别；Linux 的 uid 与 gid 是两套命名空间。
 
 常用 well-known SID：
@@ -146,6 +146,22 @@ Generic rights 通过每种对象类型的 `GENERIC_MAPPING` 映射到具体位�
 5. 遍历完仍有未授予的位 → `ACCESS_DENIED`。
 6. 如果 token 是 **restricted token**（有 restricting SIDs），用 restricting SIDs 再做一遍，结果取交集。AppContainer token 也是类似的二次检查（包 SID + capability SIDs）。
 
+```mermaid
+flowchart TB
+    A["OpenXxx / NtCreateFile<br/>desired access"] --> B["Mandatory integrity check<br/>剔除违反 IL 策略的位"]
+    B --> C["特权快捷通道<br/>SeTakeOwnership / SeSecurity 等"]
+    C --> D{"DACL 为 NULL?"}
+    D -->|"是"| G["授予全部"]
+    D -->|"否"| E["按顺序扫描 ACE<br/>deny 命中即拒绝, allow 累积"]
+    E --> F{"所有请求位已授予?"}
+    F -->|"否"| X["ACCESS_DENIED"]
+    F -->|"是"| H{"restricted / AppContainer token?"}
+    H -->|"是"| I["用 restricting SIDs 或包 SID 再扫一遍<br/>结果取交集"]
+    H -->|"否"| J["granted access 写入 handle 表项"]
+    I --> J
+    G --> J
+```
+
 `MAXIMUM_ALLOWED` 时不提前停止，遍历整个 DACL 累积所有可授予位（deny 只剔除尚未授予的位）。
 
 和 Linux 的对比：Linux 是 "owner/group/other 选**一个**类别再看 rwx"（POSIX ACL 是 owner → named user → group 类取并集 → other，再受 mask 限制）；Windows 是**有序扫描、多组累积、deny 可在任意位置**。
@@ -155,7 +171,7 @@ Generic rights 通过每种对象类型的 `GENERIC_MAPPING` 映射到具体位�
 SDDL 是 SD 的文本序列化，到处可见（`sc sdshow`、`icacls /save`、`Get-Acl | % Sddl`、`ConvertStringSecurityDescriptorToSecurityDescriptorW`）。
 
 ```
-O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(D;;WD;;;S-1-5-21-1-2-3-1001)S:(ML;OICI;NW;;;LW)
+O:BAG:SYD:PAI(D;;WD;;;S-1-5-21-1-2-3-1001)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)S:(ML;OICI;NW;;;LW)
 ```
 
 拆开读：
@@ -164,20 +180,22 @@ O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(D;;WD;;;S-1-
 - `D:PAI` DACL，flags：`P` = protected（不从父继承），`AI` = auto-inherited
 - `(A;OICI;FA;;;SY)` Allow，对象+容器继承，`FILE_ALL_ACCESS`，给 SYSTEM
 - `(A;OICI;0x1200a9;;;BU)` Allow，读+执行（`FILE_GENERIC_READ|FILE_GENERIC_EXECUTE`），给 Users
-- `(D;;WD;;;S-1-5-21-...-1001)` Deny 某个用户 `WRITE_DAC`
+- `(D;;WD;;;S-1-5-21-...-1001)` Deny 某个用户 `WRITE_DAC`（rights 位置的 `WD` 是 `WRITE_DAC`，SID 位置的 `WD` 才是 Everyone；显式 deny 按规范顺序放在最前）
 - `S:(ML;OICI;NW;;;LW)` SACL 中的 mandatory label：Low integrity，策略 No-Write-Up
 
-ACE 格式：`(type;flags;rights;object_guid;inherit_object_guid;sid)`。
+ACE 格式：`(type;flags;rights;object_guid;inherit_object_guid;sid)`（条件 ACE 等还可带额外字段）。
 
 ```c
 // Create a directory with an explicit SD from SDDL.
+#include <sddl.h>
 PSECURITY_DESCRIPTOR sd;
-ConvertStringSecurityDescriptorToSecurityDescriptorW(
-    L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;AU)",
-    SDDL_REVISION_1, &sd, NULL);
-SECURITY_ATTRIBUTES sa = { sizeof(sa), sd, FALSE };
-CreateDirectoryW(L"C:\\data\\locked", &sa);
-LocalFree(sd);
+if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;AU)",
+        SDDL_REVISION_1, &sd, NULL)) {
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), sd, FALSE };
+    CreateDirectoryW(L"C:\\data\\locked", &sa);
+    LocalFree(sd);
+}
 ```
 
 ### 对照：rwx + POSIX ACL vs Windows DACL
@@ -190,7 +208,7 @@ LocalFree(sd);
 | 权限粒度 | r/w/x | 十几种文件特定位 + 标准位 |
 | 删除 | 父目录 w+x（及 sticky） | 对象 `DELETE` 或父目录 `FILE_DELETE_CHILD` |
 | 继承 | 目录 default ACL、setgid 目录 | OI/CI/IO/NP 标志 + 自动继承，静态复制 |
-| 所有者特权 | 可 chmod | 隐式 `READ_CONTROL|WRITE_DAC` |
+| 所有者特权 | 可 chmod | 隐式 `READ_CONTROL \| WRITE_DAC` |
 | 审计 | auditd 规则（独立于文件） | 写在对象 SACL 里 |
 | 适用范围 | 文件系统为主 | 所有内核对象、服务、注册表、AD 对象 |
 
@@ -213,7 +231,7 @@ LocalFree(sd);
 | `SeSecurityPrivilege` | 管理审计和 SACL | `CAP_AUDIT_CONTROL` |
 | `SeShutdownPrivilege` | 关机 | `CAP_SYS_BOOT` |
 | `SeIncreaseBasePriorityPrivilege` | 提高调度优先级 | `CAP_SYS_NICE` |
-| `SeLockMemoryPrivilege` | 锁页、大页 | `CAP_IPC_LOCK` |
+| `SeLockMemoryPrivilege` | AWE 锁定物理页、大页（`VirtualLock` 不需要它） | `CAP_IPC_LOCK` |
 | `SeManageVolumePrivilege` | 卷维护，`SetFileValidData` | 部分 `CAP_SYS_ADMIN` |
 | `SeChangeNotifyPrivilege` | 绕过遍历检查（所有人都有，默认 enabled） | — |
 
@@ -224,12 +242,12 @@ BOOL EnablePrivilege(LPCWSTR name) {
                           TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hTok))
         return FALSE;
     TOKEN_PRIVILEGES tp = { 1 };
-    LookupPrivilegeValueW(NULL, name, &tp.Privileges[0].Luid);
     tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-    AdjustTokenPrivileges(hTok, FALSE, &tp, sizeof(tp), NULL, NULL);
-    // AdjustTokenPrivileges returns TRUE even if the privilege is absent;
-    // must check GetLastError() == ERROR_NOT_ALL_ASSIGNED.
-    BOOL ok = GetLastError() == ERROR_SUCCESS;
+    // AdjustTokenPrivileges returns TRUE even if the privilege is absent
+    // from the token; then GetLastError() == ERROR_NOT_ALL_ASSIGNED.
+    BOOL ok = LookupPrivilegeValueW(NULL, name, &tp.Privileges[0].Luid)
+           && AdjustTokenPrivileges(hTok, FALSE, &tp, sizeof(tp), NULL, NULL)
+           && GetLastError() == ERROR_SUCCESS;
     CloseHandle(hTok);
     return ok;
 }
@@ -261,6 +279,21 @@ Administrators 组的用户交互登录时，LSASS 生成**两个 linked token**
 
 提升流程：`ShellExecuteEx` 使用 `runas` verb 或 manifest 里 `requestedExecutionLevel level="requireAdministrator"` → Application Information 服务（Appinfo）→ 在 secure desktop 上显示 consent.exe → 用 linked token 以 `CreateProcessAsUser` 创建进程并把父进程改回调用者。**`CreateProcess` 本身不会触发提升**，遇到 requireAdministrator 的 exe 返回 `ERROR_ELEVATION_REQUIRED`。
 
+```mermaid
+sequenceDiagram
+    participant E as Explorer filtered token
+    participant A as Appinfo service
+    participant C as consent.exe secure desktop
+    participant L as LSASS
+    participant P as New elevated process
+    E->>A: ShellExecuteEx runas or requireAdministrator
+    A->>L: fetch linked elevated token
+    A->>C: show consent or credential prompt
+    C-->>A: user approves
+    A->>P: CreateProcessAsUser with elevated token
+    A-->>E: parent set to caller, return handle
+```
+
 和 `sudo` 的区别：
 
 - sudo 是 setuid 程序，凭配置文件授予 root；UAC 只是在**同一个用户的两个 token** 之间切换，"提升后" 依然是这个用户，不是 SYSTEM。
@@ -278,7 +311,7 @@ Mandatory Integrity Control (MIC) 是叠加在 DACL 之上的强制访问控制�
 | Untrusted | `S-1-16-0` | Anonymous |
 | Low | `S-1-16-4096` | 旧版 IE Protected Mode、AppContainer（AppContainer 总是 Low） |
 | Medium | `S-1-16-8192` | 普通用户进程（UAC 过滤后） |
-| Medium Plus | `S-1-16-8448` | 部分 UWP 相关进程 |
+| Medium Plus | `S-1-16-8448` | 少见（具体使用者以官方文档为准） |
 | High | `S-1-16-12288` | 提升后的管理员进程 |
 | System | `S-1-16-16384` | 服务、SYSTEM 进程 |
 | Protected | `S-1-16-20480` | 保留，实际很少见 |
@@ -305,8 +338,10 @@ AppContainer 是 Windows 8 引入的沙箱模型（UWP/MSIX 应用默认运行�
 ```c
 // Launch a process inside an AppContainer (error handling omitted).
 PSID acSid;
-CreateAppContainerProfile(L"my.sandbox", L"My Sandbox", L"demo",
-                          NULL, 0, &acSid);  // or DeriveAppContainerSidFromAppContainerName if exists
+HRESULT hr = CreateAppContainerProfile(L"my.sandbox", L"My Sandbox", L"demo",
+                                       NULL, 0, &acSid);
+if (hr == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS))
+    hr = DeriveAppContainerSidFromAppContainerName(L"my.sandbox", &acSid);
 SECURITY_CAPABILITIES sc = { acSid, NULL, 0, 0 };
 
 SIZE_T sz = 0;
@@ -319,8 +354,12 @@ UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
 STARTUPINFOEXW si = { { sizeof(si) } };
 si.lpAttributeList = al;
 PROCESS_INFORMATION pi;
+// child.exe (and its directory) must grant read/execute to the AppContainer,
+// e.g. via ALL APPLICATION PACKAGES (S-1-15-2-1), or the launch fails.
 CreateProcessW(L"C:\\tools\\child.exe", NULL, NULL, NULL, FALSE,
                EXTENDED_STARTUPINFO_PRESENT, NULL, NULL, &si.StartupInfo, &pi);
+DeleteProcThreadAttributeList(al);
+FreeSid(acSid);  // SIDs from these APIs are freed with FreeSid
 ```
 
 ### Chrome 沙箱 vs seccomp/namespaces
@@ -362,7 +401,7 @@ Chromium 的 Windows 沙箱组合了多种机制，各自对应 Linux 的不同�
 ## Protected Processes 与 PPL
 
 - **Protected Process**（Vista 起，最初为 DRM）：其他进程（含 SYSTEM + SeDebug）只能获得有限的访问权（`PROCESS_QUERY_LIMITED_INFORMATION`、`PROCESS_SUSPEND_RESUME`、`PROCESS_TERMINATE`、`SYNCHRONIZE` 之类），不能读写内存、注入线程。只能加载特定签名的 DLL。
-- **PPL**（Protected Process Light，8.1 起）：引入签名者层级（Signer 数值从高到低：`WinSystem` > `WinTcb` > `Windows` > `Lsa` > `Antimalware` > `CodeGen` > `Authenticode` ...），高等级的可以访问低等级的。反恶意软件服务用 `Antimalware` 级别（需要 ELAM 驱动认证）。
+- **PPL**（Protected Process Light，8.1 起）：对某些签名者（如 `WinTcb`、`Antimalware`）连 `PROCESS_TERMINATE` 也不给；引入签名者层级（Signer 数值从高到低：`WinSystem` > `WinTcb` > `Windows` > `Lsa` > `Antimalware` > `CodeGen` > `Authenticode` ...），高等级的可以访问低等级的。反恶意软件服务用 `Antimalware` 级别（需要 ELAM 驱动认证）。
 - 内核 `EPROCESS.Protection` 字段（`PS_PROTECTION`：Type + Signer）；Process Explorer 的 "Protection" 列可见；WinDbg `dt nt!_EPROCESS Protection`。
 - 只是一个内核强制的策略，管理员加载一个恶意驱动就可以绕过 —— 这就是为什么要配合驱动签名和 HVCI。
 

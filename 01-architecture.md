@@ -6,26 +6,35 @@
 
 和 Linux 一样，Windows 只用 x86 的 ring 0 和 ring 3（ARM64 上是 EL1/EL0）。差别在于 ring 0 内部的组织方式：
 
+```mermaid
+flowchart TB
+    subgraph UM["用户态 ring 3"]
+        App["应用程序 .exe / 服务进程"]
+        Sys["系统进程<br/>smss / csrss / lsass / services"]
+        SubDll["子系统 DLL<br/>kernel32 / kernelbase / user32 / gdi32 / advapi32 / ws2_32"]
+        Ntdll["ntdll.dll<br/>Nt*/Zw* 存根、Rtl*、Ldr* 加载器、Heap、Tp* 线程池"]
+        W32u["win32u.dll<br/>GUI syscall 存根"]
+    end
+    subgraph KM["内核态 ring 0"]
+        Exec["ntoskrnl.exe: Executive<br/>Ob / Mm / Ps / Io / Se / Cm / Alpc / Po / Ex"]
+        Kern["ntoskrnl.exe: Kernel<br/>Ke / Ki: 调度、同步原语、中断/DPC/APC"]
+        Win32k["win32k.sys + win32kbase / win32kfull<br/>窗口管理器 + GDI"]
+        Drv["驱动 .sys<br/>文件系统、tcpip.sys、设备驱动、过滤驱动"]
+        Hal["HAL<br/>中断控制器、计时器、多处理器细节"]
+    end
+    App --> SubDll
+    Sys --> SubDll
+    SubDll --> Ntdll
+    SubDll --> W32u
+    Ntdll -->|"syscall"| Exec
+    W32u -->|"syscall"| Win32k
+    Exec --> Kern
+    Exec --> Drv
+    Kern --> Hal
+    Drv --> Hal
 ```
- 用户态 (ring 3)
- ┌────────────────────────────────────────────────────────────────────┐
- │ 应用程序 (.exe)    系统进程(smss/csrss/lsass/services...)  服务进程 │
- │      │                                                             │
- │  子系统 DLL: kernel32.dll / kernelbase.dll / user32.dll / gdi32.dll │
- │      │      advapi32.dll / ws2_32.dll / ...                        │
- │  ntdll.dll  (Nt*/Zw* 存根、Rtl*、Ldr* 加载器、Heap、Tp* 线程池)     │
- └──────┼─────────────────────────────────────────────────────────────┘
-        │ syscall
- ┌──────▼─────────────────────────────────────────────────────────────┐
- │ 内核态 (ring 0)                                                     │
- │  ntoskrnl.exe = Executive (Ob/Mm/Ps/Io/Se/Cm/Alpc/Po/Ex ...)        │
- │               + Kernel   (Ke/Ki: 调度、同步原语、中断/DPC/APC)      │
- │  win32k.sys (+ win32kbase.sys / win32kfull.sys): 窗口管理器 + GDI    │
- │  驱动程序 (.sys): 文件系统、网络栈(tcpip.sys)、设备驱动、过滤驱动    │
- │  hal.dll  (硬件抽象层：中断控制器、计时器、多处理器细节)            │
- └────────────────────────────────────────────────────────────────────┘
- (开启 VBS 时，其上还有 Hyper-V 与 VTL1 Secure Kernel，见 12 章)
-```
+
+开启 VBS 时，其下还有 Hyper-V 与 VTL1 Secure Kernel，见 [12 章](12-virtualization-containers.md)。
 
 ### ntoskrnl 的两层：Executive 与 Kernel
 
@@ -40,7 +49,7 @@ Linux 是一个大的单体内核，子系统之间没有正式分层。Windows 
 注意：
 - 这些前缀在 `ntoskrnl.exe` 的导出符号里随处可见（`KeWaitForSingleObject`、`ObReferenceObjectByHandle`、`MmMapLockedPagesSpecifyCache`），驱动开发者直接调用它们，相当于 Linux 的 `EXPORT_SYMBOL` 接口。
 - "微内核"只是设计历史上的说法；Windows 从来不是 Mach 那种 IPC 型微内核。
-- 现代 Windows 中 HAL 已经很薄，很多功能并入内核（Windows 10 起 `hal.dll` 实际上与内核紧密耦合）。
+- 现代 Windows 中 HAL 已经很薄，`ntoskrnl.exe` 与 `hal.dll` 互相导入、紧密耦合；较新的 Windows 10/11 版本中 HAL 的大部分代码已直接并入内核映像，`hal.dll` 基本只剩转发（具体从哪个版本开始以官方资料为准）。
 - 图形（窗口管理、GDI）在内核里：`win32k.sys`。这是 NT 4.0 为了性能从 csrss 挪进内核的，Linux 没有对应物（Linux 的显示服务器 X/Wayland compositor 都在用户态，只有 DRM/KMS 在内核）。
 
 ## API 分层：Win32 API vs Native API vs syscall
@@ -50,12 +59,12 @@ Linux 程序员的直觉是：libc 是对 syscall 的薄封装，syscall ABI 稳
 | Linux | Windows | 说明 |
 |---|---|---|
 | syscall 指令 + 稳定的 syscall 号 | `syscall` 指令 + **不稳定**的 syscall 号 | 每个 build 都可能变，只有 ntdll 知道当前编号 |
-| glibc 的 syscall 包装 (`read`, `mmap`) | `ntdll.dll` 的 `Nt*` 存根 (`NtReadFile`, `NtAllocateVirtualMemory`) | Native API，大多未完整文档化，但很稳定 |
+| glibc 的 syscall 包装 (`read`, `mmap`) | `ntdll.dll` 的 `Nt*` 存根 (`NtReadFile`, `NtAllocateVirtualMemory`) | Native API，大多未完整文档化，不保证兼容，但实际上很少变动 |
 | glibc 的高层（stdio、pthread） | `kernel32.dll` / `kernelbase.dll`（`ReadFile`、`VirtualAlloc`、`CreateThread`） | **Win32 API，这才是官方稳定 ABI** |
 | — (X11/Wayland 客户端库) | `user32.dll`、`gdi32.dll` → `win32u.dll` → `win32k.sys` | GUI syscall 走另一张表 |
 | libc（C 运行时） | UCRT (`ucrtbase.dll`) + `vcruntime140.dll` | C 运行时只是 Win32 之上的一层，不是系统接口 |
 
-关键结论：**Windows 的稳定 ABI 边界在 DLL 导出函数（kernel32/kernelbase/ntdll），而不在 syscall 指令**。Go 在 Linux 上直接发 syscall、不依赖 libc；在 Windows 上 Go 也必须通过 `kernel32.dll` 调用。静态链接、"不依赖任何 DLL"的程序在 Windows 上不可行——至少要链接 ntdll。
+关键结论：**Windows 的稳定 ABI 边界在 DLL 导出函数（以 kernel32/kernelbase 等文档化的 Win32 API 为准；ntdll 导出只是事实上较稳定），而不在 syscall 指令**。Go 在 Linux 上直接发 syscall、不依赖 libc；在 Windows 上 Go 也必须通过 `kernel32.dll` 调用。"不依赖任何 DLL"的静态程序在 Windows 上没有实用价值：ntdll 总会被映射进每个进程，任何系统调用都要经它中转（自己硬编码 syscall 号理论上可行，但换个 build 就坏）。
 
 ### 一个调用的完整路径
 
@@ -176,14 +185,14 @@ smss.exe (会话 1 的子实例, 已退出) -> csrss.exe (会话 1), winlogon.ex
 | System (PID 4) | 所有内核线程（system threads）都属于它；也承载内核模式句柄表 | `kthreadd` (PID 2) 及其子线程 | Linux 每个 kthread 是独立的 task/PID；Windows 只是 System 进程里的线程 |
 | Idle (PID 0) | 每 CPU 的 idle 线程 | swapper/0 (PID 0) | 一致 |
 | Registry | 存放注册表 hive 数据的最小进程（Windows 10 1803 起），以减少内核分页池占用 | 无 | Minimal process：无 PEB、无 ntdll |
-| Memory Compression | 存放压缩页的最小进程 (Win10 起) | zram/zswap | Linux 的压缩池在内核内存，Windows 放在一个进程的用户态地址空间，可以被换出 |
-| smss.exe | 第一个用户态进程；创建分页文件、加载注册表剩余部分、为每个会话创建 csrss/wininit/winlogon | PID 1 (systemd/init) 的早期部分 | 它为每个会话 fork 自身（`RtlCreateUserProcess` 克隆自身副本）再退出 |
+| Memory Compression | 存放压缩页的最小进程（Win10 1607 起独立成进程，此前压缩页记在 System 进程名下） | zram/zswap | Linux 的压缩池在内核内存，Windows 放在一个进程的用户态地址空间，可以被换出 |
+| smss.exe | 第一个用户态进程；创建分页文件、加载注册表剩余部分、为每个会话创建 csrss/wininit/winlogon | PID 1 (systemd/init) 的早期部分 | 它为每个会话用 `RtlCreateUserProcess` 启动一个自身的新实例（不是 fork），该实例完成会话初始化后退出 |
 | csrss.exe | Win32 子系统用户态部分，每会话一个 | 无（有些像 X server 的一部分） | 关键进程 |
 | wininit.exe | 会话 0 的初始化：启动 services、lsass | systemd 的系统部分 | 关键进程 |
 | services.exe | SCM，启动并管理服务 | systemd (服务管理部分) | 服务配置在注册表 `HKLM\SYSTEM\CurrentControlSet\Services`，见 [10 章](10-system-mechanisms.md) |
 | svchost.exe | 共享服务宿主，一个进程可承载多个 DLL 形式的服务 | 无直接对应；有点像多个 daemon 合并进一个进程 | Win10 1703 起内存 > 3.5GB 时基本一服务一进程 |
 | lsass.exe | 认证、生成访问令牌、安全策略 | PAM + sssd + polkit 的混合 | 被攻击者最爱 dump 的进程，可开启 PPL / Credential Guard |
-| winlogon.exe | 交互式登录、SAS (Ctrl+Alt+Del)、锁屏 | login/getty + 显示管理器 (gdm) | SAS 由内核键盘驱动保证只能送给 winlogon |
+| winlogon.exe | 交互式登录、SAS (Ctrl+Alt+Del)、锁屏 | login/getty + 显示管理器 (gdm) | Ctrl+Alt+Del 由 win32k 在内核里识别并只通知 winlogon，普通程序无法拦截或伪造 |
 | dwm.exe | 合成窗口管理器 | Wayland compositor | Windows 8 起不可关闭 |
 | explorer.exe | 桌面 shell | GNOME Shell/桌面环境 | 普通用户进程，杀掉可重启 |
 
@@ -223,18 +232,21 @@ Session (会话)          \Sessions\N，有自己的 csrss、win32k 会话空间
 
 ## 启动流程
 
-```
-UEFI 固件
- -> \EFI\Microsoft\Boot\bootmgfw.efi   (Windows Boot Manager, 读取 BCD 配置存储)
- -> \Windows\System32\winload.efi      (OS loader)
-      加载 ntoskrnl.exe、hal.dll、SYSTEM hive、boot-start 驱动 (Start=0)
-      (Measured Boot/TPM、Secure Boot 验证签名；VBS 时还加载 hvloader 与 Hyper-V)
- -> ntoskrnl: KiSystemStartup -> 阶段 0/阶段 1 初始化 (Phase1Initialization)
-      初始化 Mm/Ob/Se/Ps/Io，PnP 枚举，加载 system-start 驱动 (Start=1)
-      创建 System 进程中的线程，启动 smss.exe
- -> smss.exe: 分页文件、环境变量、KnownDLLs、为会话 0/1 创建子 smss
-      -> 会话 0: csrss.exe + wininit.exe -> services.exe (auto-start 服务, Start=2), lsass.exe
-      -> 会话 1: csrss.exe + winlogon.exe -> LogonUI -> 用户登录 -> userinit -> explorer
+```mermaid
+flowchart TB
+    Fw["UEFI 固件"] --> Bm["bootmgfw.efi<br/>Windows Boot Manager，读 BCD"]
+    Bm --> Wl["winload.efi<br/>加载 ntoskrnl、HAL、SYSTEM hive、boot-start 驱动 Start=0<br/>Secure Boot 验签、Measured Boot；VBS 时经 hvloader 启动 Hyper-V"]
+    Wl --> Kr["ntoskrnl: KiSystemStartup<br/>Phase 0 / Phase 1 初始化 Mm Ob Se Ps Io<br/>PnP 枚举、system-start 驱动 Start=1"]
+    Kr --> Smss["smss.exe<br/>分页文件、环境变量、KnownDLLs、其余 hive"]
+    Smss --> S0["会话 0 子 smss"]
+    Smss --> S1["会话 1 子 smss"]
+    S0 --> Csrss0["csrss.exe"]
+    S0 --> Wininit["wininit.exe"]
+    Wininit --> Svc["services.exe<br/>auto-start 服务 Start=2"]
+    Wininit --> Lsass["lsass.exe"]
+    S1 --> Csrss1["csrss.exe"]
+    S1 --> Winlogon["winlogon.exe"]
+    Winlogon --> Logon["LogonUI → 用户登录 → userinit → explorer"]
 ```
 
 | Linux | Windows |

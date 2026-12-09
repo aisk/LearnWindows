@@ -26,7 +26,7 @@ Windows 由执行体的 **Object Manager**（`Ob*`）统一管理内核资源。
 
 ## 对象类型
 
-查看系统中所有对象类型：WinObj 的 `\ObjectTypes` 目录，或 WinDbg `!object \ObjectTypes`。Windows 11 上有 70 个左右。常见的：
+查看系统中所有对象类型：WinObj 的 `\ObjectTypes` 目录，或 WinDbg `!object \ObjectTypes`。Windows 10/11 上大约 70 个（随版本增减）。常见的：
 
 | 对象类型 | 创建 API | Linux 近似 |
 |---|---|---|
@@ -130,14 +130,17 @@ si.StartupInfo.cb = sizeof(si);
 si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
 si.StartupInfo.hStdOutput = hWrite;
 si.StartupInfo.hStdError  = hWrite;
-si.StartupInfo.hStdInput  = GetStdHandle(STD_INPUT_HANDLE);
+si.StartupInfo.hStdInput  = NULL;   // only handles in the list are inherited
 si.lpAttributeList = attrs;
 
 PROCESS_INFORMATION pi;
-WCHAR cmd[] = L"cmd.exe /c dir";
-CreateProcessW(NULL, cmd, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT,
-               NULL, NULL, &si.StartupInfo, &pi);
-CloseHandle(hWrite);   // parent no longer needs the write end
+WCHAR cmd[] = L"cmd.exe /c dir";   // must be writable
+BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT,
+                         NULL, NULL, &si.StartupInfo, &pi);
+CloseHandle(hWrite);   // parent must drop the write end, or ReadFile(hRead) never sees EOF
+DeleteProcThreadAttributeList(attrs);
+HeapFree(GetProcessHeap(), 0, attrs);
+if (ok) { CloseHandle(pi.hThread); /* read hRead until EOF, then wait on pi.hProcess */ }
 ```
 
 子进程怎么知道继承来的句柄值？Linux 里约定 fd 0/1/2 或用 `LISTEN_FDS` 环境变量；Windows 里只有标准句柄通过 `STARTUPINFO` 有约定位置，其他句柄值必须通过命令行参数、环境变量或其他 IPC 告诉子进程。
@@ -188,24 +191,22 @@ DuplicateHandle(GetCurrentProcess(), hLocal,
 
 对象管理器维护一个独立于文件系统的层次命名空间，根是 `\`。用 Sysinternals **WinObj** 浏览（以管理员运行才能看到更多目录）。
 
-```
-\
-├─ Device\                     设备对象: HarddiskVolume3, Tcp, Afd, NamedPipe, Mailslot, Null ...
-├─ Driver\, FileSystem\        驱动对象
-├─ GLOBAL??\                   全局 "DOS 设备" 符号链接: C: -> \Device\HarddiskVolume3,
-│                                PhysicalDrive0, COM1, NUL, Global -> \GLOBAL?? ...
-├─ ?? (伪目录)                  "当前会话的 DosDevices"，解析时先查会话本地再回落到 \GLOBAL??
-├─ BaseNamedObjects\           会话 0 / 全局的 Win32 命名对象 (event、mutex、section...)
-├─ Sessions\
-│   ├─ 0\ ... 
-│   ├─ 1\BaseNamedObjects\     会话 1 的本地命名对象
-│   │  └─ Windows\, DosDevices -> ...
-│   └─ 0\DosDevices\<LUID>\    每个登录会话 (按 LUID) 的本地 DOS 设备，如 net use 映射的网络盘符
-├─ KnownDlls\                  预映射的系统 DLL section 对象
-├─ ObjectTypes\                所有对象类型
-├─ RPC Control\                ALPC 端口
-├─ Callback\, KernelObjects\   内核回调对象、系统事件 (如 LowMemoryCondition)
-└─ REGISTRY  (Key 对象的根，由配置管理器解析，即 \REGISTRY\MACHINE, \REGISTRY\USER)
+```mermaid
+flowchart LR
+    Root["\ 根目录"]
+    Root --> Dev["Device<br/>HarddiskVolume3、Tcp、Afd、NamedPipe、Null ..."]
+    Root --> Drv["Driver、FileSystem<br/>驱动对象"]
+    Root --> Glob["GLOBAL??<br/>全局 DOS 设备符号链接<br/>C: → \Device\HarddiskVolume3、PhysicalDrive0、COM1、NUL<br/>Global → \GLOBAL??"]
+    Root --> QQ["?? 伪目录<br/>先查登录会话本地 DosDevices，再回落到 GLOBAL??"]
+    Root --> BNO["BaseNamedObjects<br/>会话 0 / Global 的命名对象"]
+    Root --> Sess["Sessions"]
+    Sess --> S1["1\BaseNamedObjects<br/>会话 1 的 Local 命名对象"]
+    Sess --> Luid["0\DosDevices\LUID<br/>每个登录会话的盘符，如 net use 映射"]
+    Root --> KD["KnownDlls<br/>预映射的系统 DLL section"]
+    Root --> OT["ObjectTypes<br/>所有对象类型"]
+    Root --> RPC["RPC Control<br/>ALPC 端口"]
+    Root --> KO["Callback、KernelObjects<br/>回调对象、LowMemoryCondition 等"]
+    Root --> Reg["REGISTRY<br/>Key 对象根，交给配置管理器解析"]
 ```
 
 ### 盘符只是符号链接
@@ -216,6 +217,15 @@ DuplicateHandle(GetCurrentProcess(), hLocal,
 2. 对象管理器解析 `\??` → 先查当前登录会话的 DosDevices 目录，再查 `\GLOBAL??`。
 3. `C:` 是一个 SymbolicLink 对象，指向 `\Device\HarddiskVolume3`。
 4. `\Device\HarddiskVolume3` 是设备对象，其类型有 **parse 过程**；对象管理器把剩余路径 `\Windows\notepad.exe` 交给 I/O 管理器 → 卷上挂载的文件系统驱动 (NTFS) 继续解析。
+
+```mermaid
+flowchart LR
+    W["C:\Windows\notepad.exe"] -->|"ntdll 转换"| N["\??\C:\Windows\notepad.exe"]
+    N -->|"Ob 解析 ??"| L["符号链接 C:<br/>→ \Device\HarddiskVolume3"]
+    L --> D["设备对象<br/>类型带 parse 过程"]
+    D -->|"剩余路径 \Windows\notepad.exe"| IO["I/O 管理器"]
+    IO --> FS["NTFS 驱动继续解析"]
+```
 
 所以"盘符"大致相当于 Linux 中 `/dev/sda3` 与挂载点合二为一的符号链接。`subst X: C:\some\dir`、`DefineDosDevice` 就是在会话本地 DosDevices 中创建符号链接。用户态访问设备：`\\.\PhysicalDrive0`、`\\.\C:`、`\\.\pipe\name`（`\\.\` 映射到 `\??\`）。前缀 `\\?\` 则告诉 Win32 层不做路径规范化（并绕过 `MAX_PATH`），直接映射到 `\??\`。
 
@@ -408,7 +418,7 @@ int main(void) {
     if (snap == INVALID_HANDLE_VALUE) return 1;
     PROCESSENTRY32W pe = { .dwSize = sizeof(pe) };
     for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
-        wprintf(L"%6lu %6lu %2lu %s\n", pe.th32ProcessID, pe.th32ParentProcessID,
+        wprintf(L"%6lu %6lu %2lu %ls\n", pe.th32ProcessID, pe.th32ParentProcessID,
                 pe.cntThreads, pe.szExeFile);
     }
     CloseHandle(snap);

@@ -4,15 +4,23 @@ Windows 的网络栈是分层的驱动栈：Winsock（用户态）→ AFD → TC
 
 ## 架构：从 `send()` 到网卡
 
-```
- user   app ── ws2_32.dll (Winsock 2 API, provider dispatch)
-             └─ mswsock.dll (Microsoft base provider: AcceptEx/ConnectEx/RIO, NtDeviceIoControlFile)
- ─────────────────────────────── IOCTL on \Device\Afd handle ────────────
- kernel afd.sys        (Ancillary Function Driver: socket objects, buffering, select/poll, IOCP plumbing)
-        tcpip.sys      (TCP/IP v4+v6 dual stack, "Next Generation TCP/IP" since Vista) + netio.sys (WFP, NSI)
-        [tdx.sys]      (legacy TDI clients translation)
-        ndis.sys       (NDIS: protocol ↔ filter (LWF) ↔ miniport)
-        NIC miniport   (e.g. e1000, mlx5, netvsc for Hyper-V)
+```mermaid
+flowchart TB
+    subgraph UM["用户态"]
+        App["应用"] --> WS2["ws2_32.dll<br/>Winsock 2 API, provider 分派"]
+        WS2 --> MSW["mswsock.dll<br/>base provider: AcceptEx/ConnectEx/RIO"]
+    end
+    subgraph KM["内核态"]
+        AFD["afd.sys<br/>socket 端点, 缓冲, select/poll"]
+        TCPIP["tcpip.sys + netio.sys<br/>Vista 起的新一代 TCP/IP 双栈<br/>WFP, NSI"]
+        TDX["tdx.sys<br/>旧 TDI 客户端转换"]
+        NDIS["ndis.sys<br/>protocol / LWF filter / miniport"]
+        NIC["网卡 miniport<br/>如 e1000, mlx5, netvsc"]
+        AFD --> TCPIP
+        TDX --> TCPIP
+        TCPIP --> NDIS --> NIC
+    end
+    MSW -->|"NtDeviceIoControlFile on \Device\Afd handle"| AFD
 ```
 
 | Linux | Windows |
@@ -23,10 +31,10 @@ Windows 的网络栈是分层的驱动栈：Winsock（用户态）→ AFD → TC
 | netfilter 钩子 | **WFP**（netio.sys / tcpip.sys 里的分类点） |
 | `net_device` + qdisc/tc | NDIS + LWF（轻量过滤驱动） |
 | 网卡驱动 | NDIS miniport |
-| 内核态 socket（`sock_create_kern`） | **WSK**（Winsock Kernel）：http.sys、SMB（srv2/mrxsmb）、内核 DNS 客户端等都在用 |
+| 内核态 socket（`sock_create_kern`） | **WSK**（Winsock Kernel）：http.sys、SMB 等内核组件和第三方驱动用它收发数据 |
 | kTLS / khttpd | **http.sys**：内核态 HTTP 服务器（HTTP Server API，IIS 和 .NET HttpSys 都基于它），支持端口共享（`netsh http show urlacl`） |
 
-- **LSP**（Layered Service Provider，在 ws2_32 层插入的 DLL）曾经被广泛滥用，Windows 8 起已经弃用，现在应该改用 WFP。只有存在 LSP 时，`SOCKET` 才可能不是真正的内核句柄。
+- **LSP**（Layered Service Provider，在 ws2_32 层插入的 DLL）曾经被广泛滥用，Windows 8 / Server 2012 起已经弃用，现在应该改用 WFP。只有存在 LSP 时，`SOCKET` 才可能不是真正的内核句柄。
 - QUIC：msquic（用户态和内核态都有），http.sys 用它支持 HTTP/3，SMB over QUIC 也用它。
 
 ## Winsock 与 BSD socket 的差异
@@ -49,7 +57,7 @@ closesocket(s);                                         // NOT close()
 | 初始化 | 无 | `WSAStartup` / `WSACleanup` |
 | 句柄类型 | `int` fd，和文件共用同一张 fd 表 | `SOCKET`（`UINT_PTR`）。对于微软 base provider，它**就是一个内核文件句柄**（IFS handle），但不是 CRT 的 fd：不能传给 `_read`/`close`，也不能被 `dup2` 到 stdin |
 | 无效值和错误 | `-1`、`errno` | `INVALID_SOCKET`、`SOCKET_ERROR`，`WSAGetLastError()`（线程局部），错误码是 `WSAEWOULDBLOCK`、`WSAECONNRESET` 等 |
-| 关闭 | `close` | `closesocket`。调用 `CloseHandle` 会绕过 AFD 的清理逻辑，结果未定义 |
+| 关闭 | `close` | `closesocket`。调用 `CloseHandle` 会绕过 ws2_32 和 provider（尤其是 LSP）的清理逻辑，官方不支持 |
 | 读写 | `read/write` 可用于 socket | 用 `recv/send/WSARecv/WSASend`。`ReadFile/WriteFile` 在 IFS 句柄上可以用，但不推荐 |
 | 非阻塞 | `fcntl(O_NONBLOCK)` | `u_long one = 1; ioctlsocket(s, FIONBIO, &one);`。注意：`WSAEventSelect`/`WSAAsyncSelect` 会自动把 socket 设为非阻塞 |
 | 进行中的连接 | `EINPROGRESS` | `WSAEWOULDBLOCK` |
@@ -57,13 +65,13 @@ closesocket(s);                                         // NOT close()
 | `poll` | `poll` | `WSAPoll`（Vista 起）。早期版本有一个缺陷：连接失败时不报告 `POLLERR`/`POLLHUP`，据说 Windows 10 2004 前后才修复（版本号未核实）。可移植代码最好避开 |
 | fork 继承 | 自动 | 没有 fork。跨进程传递用 `WSADuplicateSocket` 加 `WSAPROTOCOL_INFO` |
 | 异步通知 | 信号驱动 I/O（`O_ASYNC`），很少用 | `WSAAsyncSelect`（投递窗口消息，GUI 时代的方案）、`WSAEventSelect`（关联事件对象，受 `WaitForMultipleObjects` 的 64 个对象上限限制） |
-| `SO_REUSEADDR` | 允许 TIME_WAIT 状态下重新 bind | **语义不同**：允许**抢占**一个正在监听的端口（有安全风险）。要独占端口用 `SO_EXCLUSIVEADDRUSE`。Windows 上 TIME_WAIT 本来就不阻止 bind |
+| `SO_REUSEADDR` | 允许 TIME_WAIT 状态下重新 bind | **语义不同**：允许**抢占**一个正在监听的端口（有安全风险；Server 2003 起，跨用户账户的抢占受到限制）。要独占端口用 `SO_EXCLUSIVEADDRUSE`。TIME_WAIT 连接通常不阻止新的监听 socket bind（以官方文档 *Using SO_REUSEADDR and SO_EXCLUSIVEADDRUSE* 为准） |
 | `SIGPIPE` | 默认会触发 | 不存在，直接返回 `WSAECONNRESET`/`WSAESHUTDOWN` |
 | `sendfile`/`splice` | `sendfile` | `TransmitFile`、`TransmitPackets` |
 
 ## 异步模型：overlapped I/O + IOCP
 
-Linux 的思路是**就绪通知**（epoll 告诉你"现在可读了"，你自己去 `read`）。Windows 的思路是**完成通知**：先把缓冲区交给内核（`WSARecv`），数据到了内核直接拷进去，然后往 IOCP 里投递一个"完成包"。这和 io_uring 的模型一致，比 io_uring 早了将近 20 年。IOCP 的基本原理见 [I/O 模型](06-io.md)。
+Linux 的思路是**就绪通知**（epoll 告诉你"现在可读了"，你自己去 `read`）。Windows 的思路是**完成通知**：先把缓冲区交给内核（`WSARecv`），数据到了内核直接拷进去，然后往 IOCP 里投递一个"完成包"。这和 io_uring 的模型一致，但 IOCP 早在 NT 3.5（1994）就有了，比 io_uring（2019）早 20 多年。IOCP 的基本原理见 [I/O 模型](06-io.md)。
 
 要点：
 - 一个 socket 只需要关联一次：`CreateIoCompletionPort((HANDLE)s, iocp, key, 0)`。
@@ -77,8 +85,8 @@ Linux 的思路是**就绪通知**（epoll 告诉你"现在可读了"，你自�
 
 这些函数不在 ws2_32 的导出表里，需要通过 `WSAIoctl(SIO_GET_EXTENSION_FUNCTION_POINTER, &GUID)` 获取函数指针（GUID 分别是 `WSAID_ACCEPTEX`、`WSAID_CONNECTEX`、`WSAID_DISCONNECTEX`、`WSAID_TRANSMITFILE`、`WSAID_GETACCEPTEXSOCKADDRS`）。
 
-- **AcceptEx**：**接受连接用的 socket 要预先创建好**，不是由内核返回新 fd。它还可以在接受连接的同时收下第一块数据。完成后必须执行 `setsockopt(accepted, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, (char*)&listen, sizeof listen)`，否则 `getpeername`、`shutdown` 等调用会失败。地址缓冲区每个至少要 `sizeof(sockaddr_storage)+16` 字节。
-- **ConnectEx**：异步 connect，**socket 必须先 bind**（绑到通配地址、端口 0 即可）。完成后同样需要 `SO_UPDATE_CONNECT_CONTEXT`。
+- **AcceptEx**：**接受连接用的 socket 要预先创建好**，不是由内核返回新 fd。它还可以在接受连接的同时收下第一块数据。完成后必须执行 `setsockopt(accepted, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, (char*)&listen, sizeof listen)`，否则 `getpeername`、`shutdown` 等调用会失败。每个地址缓冲区至少要比协议最大地址长度多 16 字节，常用 `sizeof(sockaddr_storage)+16`。
+- **ConnectEx**：异步 connect，**socket 必须先 bind**（绑到通配地址、端口 0 即可）。完成后同样需要 `setsockopt(s, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, NULL, 0)`。
 - **DisconnectEx(TF_REUSE_SOCKET)**：断开连接后保留 socket，可以再交给 AcceptEx 或 ConnectEx 复用，省掉创建 socket 的开销。
 - **TransmitFile**：内核直接把文件（经过 Cache Manager）发到 socket，相当于 `sendfile`，还能附带头部和尾部缓冲区。
 
@@ -200,7 +208,7 @@ Windows 选择了完成模型，没有提供公开的"就绪通知 + 大量句�
 | `accept4` | `AcceptEx`（需要预建 socket） |
 | `SO_REUSEPORT` 多进程负载均衡 | 没有等价物。通常一个 IOCP 加多个线程，或者用 http.sys 做端口共享 |
 | `sendfile` | `TransmitFile` |
-| `MSG_ZEROCOPY` | 默认就是："大块 overlapped send"会锁住用户缓冲区直接 DMA（AFD 对小块数据会拷贝，阈值可以调） |
+| `MSG_ZEROCOPY` | 没有同名开关。overlapped send 时 AFD 可以不拷贝到自己的缓冲区，而是锁住用户缓冲区直到发送完成（例如 `SO_SNDBUF=0` 时）；下层是否还有拷贝取决于卸载能力（细节以官方文档为准） |
 
 ## WFP 与 Windows 防火墙
 
@@ -228,7 +236,7 @@ Windows 选择了完成模型，没有提供公开的"就绪通知 + 大量句�
 - **eBPF for Windows**（`microsoft/ebpf-for-windows`）：
   - 复用 Linux 的工具链：clang 生成 BPF 字节码，用 **PREVAIL** 验证器（在用户态的受保护服务里运行，不在内核里），再由 uBPF 解释执行、JIT，或者**编译成原生 PE 驱动**（HVCI 开启时只能用这种方式）。
   - 钩子有限：XDP（经由 xdp-for-windows）、`bind`、`cgroup/sock_addr`（connect/recv_accept 时可以做重定向）、`sockops` 等。**没有** kprobe/tracepoint 这类通用跟踪钩子。map 类型和 helper 都是 Linux 的子集。
-  - 现状：可以用于生产场景（例如 Cilium/Calico 等项目在 Windows 上的尝试），但完成度远不及 Linux，不能把它当成 bpftrace 的替代品（具体版本状态未核实）。Windows 上的跟踪还是用 ETW，见 [工具与调试](13-tools-debugging.md)。
+  - 现状：已有项目在尝试基于它做容器网络数据面，但完成度远不及 Linux，不能把它当成 bpftrace 的替代品（具体版本状态未核实）。Windows 上的跟踪还是用 ETW，见 [工具与调试](13-tools-debugging.md)。
 
 ## 性能相关：RSS、卸载、TCP 参数
 
@@ -240,7 +248,7 @@ Windows 选择了完成模型，没有提供公开的"就绪通知 + 大量句�
 
 ## AF_UNIX、命名管道与 SMB
 
-- **AF_UNIX**：Windows 10 1803 起支持，头文件 `afunix.h`，`sockaddr_un` 和 Linux 一样。限制：**只支持 `SOCK_STREAM`**（不支持 `SOCK_DGRAM`/`SOCK_SEQPACKET`），**不能传递 fd**（`SCM_RIGHTS` 不可用），没有 `SO_PEERCRED`。是否支持抽象命名空间有不同说法（未核实）。socket 文件在 NTFS 上表现为 `IO_REPARSE_TAG_AF_UNIX` 重解析点。WSL 和 Windows 进程之间可以通过它通信（有一定限制）。
+- **AF_UNIX**：Windows 10 1803 起支持，头文件 `afunix.h`，`sockaddr_un` 和 Linux 一样。限制：**只支持 `SOCK_STREAM`**（不支持 `SOCK_DGRAM`/`SOCK_SEQPACKET`），**不能传递 fd**（`SCM_RIGHTS` 不可用），没有 `SO_PEERCRED`，但可以用 `SIO_AF_UNIX_GETPEERPID` 拿到对端 PID。是否支持抽象命名空间有不同说法（未核实）。socket 文件在 NTFS 上表现为 `IO_REPARSE_TAG_AF_UNIX` 重解析点。WSL 和 Windows 进程之间可以通过它通信（有一定限制）。
 - **命名管道**才是 Windows 传统的本地 IPC 主力：`\\.\pipe\name`，带 ACL 和身份模拟（impersonation）。它**可以跨网络**：`\\server\pipe\name` 经由 SMB 传输，RPC 的 `ncacn_np` 走的就是这条路。细节见 [同步与 IPC](04-sync-ipc.md)。
 - **SMB**：客户端是 RDBSS + mrxsmb（网络重定向器，挂在 MUP 下面），服务端是 srv2.sys（内核态，相当于 ksmbd）。SMB3 特性包括多通道、SMB Direct（RDMA）、加密、透明故障转移、SMB over QUIC。`Get-SmbConnection`、`Get-SmbSession`、`net use`。oplock 和 lease 见 [文件系统与缓存](07-filesystem-cache.md)。
 - 跨网络的 RPC/DCOM（`ncacn_ip_tcp`、端点映射器 135 端口）见 [COM/RPC/WMI](11-com-rpc-wmi.md)。
@@ -260,9 +268,9 @@ Windows 选择了完成模型，没有提供公开的"就绪通知 + 大量句�
 | 邻居表 | `ip neigh` | `Get-NetNeighbor`、`arp -a` |
 | DNS | `dig`、`resolvectl` | `Resolve-DnsName`、`nslookup`、`ipconfig /displaydns /flushdns`（DNS 缓存由 Dnscache 服务维护） |
 | 连通性 | `nc -zv`、`traceroute`、`mtr` | `Test-NetConnection host -Port 443`、`tracert`、`pathping` |
-| 抓包 | `tcpdump` | **pktmon**（内置，Windows 10 2004 起）：`pktmon start --capture --pkt-size 0`，`pktmon stop`，`pktmon etl2pcap PktMon.etl`；`netsh trace start capture=yes`（生成 .etl，可以用微软的 etl2pcapng 转换）；Wireshark + Npcap |
+| 抓包 | `tcpdump` | **pktmon**（Windows 10 1809 起内置，2004 起加入实时显示和 pcapng 转换）：`pktmon start --capture --pkt-size 0`，`pktmon stop`，`pktmon etl2pcap PktMon.etl`；`netsh trace start capture=yes`（生成 .etl，可以用微软的 etl2pcapng 转换）；Wireshark + Npcap |
 | 包在栈里被谁丢了 | `dropwatch`、`perf trace`、`nft trace` | pktmon 能显示包在各个组件（NDIS、WFP、vmswitch）之间的路径以及**丢包原因**；`netsh wfp capture` |
-| 内核网络跟踪 | ftrace、bpftrace | ETW provider：`Microsoft-Windows-TCPIP`、`Microsoft-Windows-Winsock-AFD`、`Microsoft-Windows-NDIS-PacketCapture`、`Microsoft-Windows-WFP`；`netsh trace start provider=...`、`wpr -start Network`，再用 WPA 或 Message Analyzer 的替代工具分析 |
+| 内核网络跟踪 | ftrace、bpftrace | ETW provider：`Microsoft-Windows-TCPIP`、`Microsoft-Windows-Winsock-AFD`、`Microsoft-Windows-NDIS-PacketCapture`、`Microsoft-Windows-WFP`；`netsh trace start provider=...`、`wpr -start Network`，再用 WPA 分析（Message Analyzer 已在 2019 年下线） |
 | 统计 | `nstat`、`/proc/net/snmp` | `netstat -s`、`Get-NetAdapterStatistics`、perfmon 的 `\TCPv4\*`、`\Network Interface\*` |
 | 进程网络流量 | `nethogs` | 资源监视器（resmon）的"网络"页 |
 | 内核调试 | crash | WinDbg：`!handle` 查看 `\Device\Afd` 句柄；`!ndiskd.netadapter`、`!ndiskd.miniport`（NDIS 调试扩展） |

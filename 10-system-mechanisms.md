@@ -15,7 +15,7 @@ Windows 用 "trap" 统称中断、异常、系统调用的入口。内核的 tra
 
 中断控制器：APIC/x2APIC，Windows 抽象成 HAL 里的 "中断向量 ↔ IRQL" 映射（x64 上 IRQL 直接是 CR8 = TPR 的高 4 位，向量号 / 16 即 IRQL）。MSI/MSI-X 驱动通过 `IoConnectInterruptEx` 连接。
 
-观察：WinDbg `!idt`（中断表）、`!irql`、`!pcr`/`!prcb`；Process Explorer 的伪进程 "Interrupts" 和 "Deferred Procedure Calls" 显示 CPU 时间；WPR/WPA 的 "DPC/ISR" 图（≈ `/proc/interrupts` + `perf` 的 irq 统计）。
+观察：WinDbg `!idt`（中断表）、`!irql`、`!pcr`/`!prcb`；Process Explorer 的伪进程 "Interrupts"（硬件中断与 DPC 合计）显示 CPU 时间；WPR/WPA 的 "DPC/ISR" 图（≈ `/proc/interrupts` + `perf` 的 irq 统计）。
 
 ## IRQL：Windows 最核心的概念之一
 
@@ -51,7 +51,7 @@ ISR 在 DIRQL 只做最少工作（ack 硬件、读状态），然后 `KeInsertQ
 | 运行上下文 | softirq 不可睡眠，可被 hardirq 打断 | DISPATCH_LEVEL，不可等待，可被 DIRQL 打断 |
 | 过载 | 转给 `ksoftirqd/N` 线程 | DPC 队列在 idle 线程或 DPC 深度阈值触发时排空；无类似 ksoftirqd 的 "降级到普通线程" |
 | 看门狗 | softlockup/hardlockup detector | DPC watchdog：单个 DPC 或累计 DPC 时间过长 → `DPC_WATCHDOG_VIOLATION` (0x133) |
-| 定向 CPU | `raise_softirq` 只在本 CPU | `KeSetTargetProcessorDpc`、DPC importance（High 时立即发 IPI） |
+| 定向 CPU | `raise_softirq` 只在本 CPU | `KeSetTargetProcessorDpc`、DPC importance（较高 importance 的远程 DPC 会向目标 CPU 发 IPI） |
 | 线程化 | `request_threaded_irq` | Threaded DPC（`KeInitializeThreadedDpc`），在 PASSIVE 的实时优先级线程中运行，可通过注册表全局关掉 |
 
 DPC 延迟是 Windows 音频/实时性能问题的头号原因，诊断用 **LatencyMon** 或 WPR 的 DPC/ISR 分析（`xperf -on PROC_THREAD+LOADER+DPC+INTERRUPT`）。
@@ -60,7 +60,7 @@ DPC 延迟是 Windows 音频/实时性能问题的头号原因，诊断用 **Lat
 
 APC（Asynchronous Procedure Call）是 "排给某个**线程**的回调"，在该线程上下文里执行（DPC 不关心当前是哪个线程）。
 
-- **Kernel APC**：special kernel APC（APC_LEVEL 执行，无法屏蔽，除非提升 IRQL）、normal kernel APC（PASSIVE 执行）。I/O 管理器用它把 I/O 完成结果拷回发起线程的地址空间（"I/O completion APC"），也用于 `NtSuspendThread`、`NtGetContextThread` 等。
+- **Kernel APC**：special kernel APC（APC_LEVEL 执行，`KeEnterCriticalRegion` 挡不住，只能靠提升 IRQL 或 `KeEnterGuardedRegion`）、normal kernel APC（PASSIVE 执行）。I/O 管理器用它把 I/O 完成结果拷回发起线程的地址空间（"I/O completion APC"），也用于 `NtSuspendThread`、`NtGetContextThread` 等。
 - **User APC**：`QueueUserAPC`；只有当目标线程进入 **alertable wait**（`SleepEx(..., TRUE)`、`WaitForSingleObjectEx(..., TRUE)`、`MsgWaitForMultipleObjectsEx(MWMO_ALERTABLE)`、`GetQueuedCompletionStatusEx(..., TRUE)`）时才执行。`ReadFileEx`/`WriteFileEx` 的完成例程就是 user APC（见 [I/O](06-io.md)）。
 - **Special user APC**（Windows 11 / Server 2022 起，`QueueUserAPC2` + `QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC`）：不需要 alertable，强制打断线程执行 —— 最接近 Linux 的异步信号，所以同样有信号安全问题。
 - 线程终止也是靠向线程排一个内核 APC 实现的（≈ Linux 的 `SIGKILL` 在返回用户态时处理）。
@@ -80,7 +80,7 @@ WinDbg：`!thread` 显示 wait blocks 与等待原因，`!object`，`!locks`。�
 ## 计时器与时钟
 
 - **时钟中断**：默认间隔 15.625 ms（64 Hz）。这是 `Sleep(1)` 实际睡 ~15 ms、`GetTickCount` 分辨率 ~16 ms 的原因。Linux 对应 `CONFIG_HZ`（典型 250/1000）+ hrtimer。
-- **`timeBeginPeriod(1)`**：请求更高的时钟中断频率（最低约 0.5 ms，`NtSetTimerResolution`）。历史上是**全局**效果（一个程序调用影响整个系统功耗）。Windows 10 2004 起改为按进程计算：未调用的进程不再从中受益；Windows 11 起最小化/不可见窗口的进程请求可能被忽略。查看当前分辨率：Sysinternals `clockres`；查谁请求了高精度：`powercfg /energy`。
+- **`timeBeginPeriod(1)`**：请求更高的时钟中断频率（`timeBeginPeriod` 最小 1 ms；未文档化的 `NtSetTimerResolution` 可到约 0.5 ms）。历史上是**全局**效果（一个程序调用影响整个系统功耗）。Windows 10 2004 起改为按进程计算：未调用的进程不再从中受益；Windows 11 起最小化/不可见窗口的进程请求可能被忽略。查看当前分辨率：Sysinternals `clockres`；查谁请求了高精度：`powercfg /energy`。
 - **Dynamic tick**（Windows 8 起）：空闲 CPU 不再周期性收到时钟中断 ≈ Linux `NO_HZ_IDLE`。只有一个 "clock owner" CPU 维护系统时间。
 - **Timer coalescing**：`SetWaitableTimerEx` 的 `TolerableDelay`、内核 `KeSetCoalescableTimer` 允许把到期时间对齐到更粗的边界，减少唤醒次数 ≈ Linux 的 `timer_slack_ns` / `prctl(PR_SET_TIMERSLACK)`、round_jiffies。
 - **高精度可等待计时器**：`CreateWaitableTimerExW(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, ...)`（Windows 10 1803 起）不依赖全局时钟频率 ≈ hrtimer/`timerfd`。
@@ -114,8 +114,8 @@ WinDbg：`!thread` 显示 wait blocks 与等待原因，`!object`，`!locks`。�
 | Queued spinlock（`KeAcquireInStackQueuedSpinLock`） | 每个等待者在自己的栈上自旋，FIFO 公平、缓存友好 | qspinlock（MCS 思想） |
 | Executive spinlock（`ExAcquireSpinLockShared/Exclusive`） | 读写自旋锁 | `rwlock_t` |
 | Fast mutex / guarded mutex | 不可递归，fast mutex 提升到 APC_LEVEL；Windows 8 起二者实现相同 | `struct mutex` |
-| Pushlock（`EX_PUSH_LOCK`，驱动侧用 `FltAcquirePushLock*` 或 `ExAcquirePushLock*`，部分自 Win10 起对驱动公开） | 指针大小、共享/独占、无递归，内核内部大量使用 | `rw_semaphore` |
-| `ERESOURCE`（`ExAcquireResourceSharedLite/ExclusiveLite`） | 共享/独占、**可递归**、记录 owner、可升降级，文件系统常用 | `rw_semaphore`（但 Linux 不支持递归） |
+| Pushlock（`EX_PUSH_LOCK`；minifilter 可用 `FltAcquirePushLock*`，`ExAcquirePushLock*` 对普通驱动的可用性以 WDK 文档为准） | 指针大小、共享/独占、无递归，内核内部大量使用 | `rw_semaphore` |
+| `ERESOURCE`（`ExAcquireResourceSharedLite/ExclusiveLite`） | 共享/独占、**可递归**、记录 owner、可由独占降为共享（`ExConvertExclusiveToSharedLite`），文件系统常用 | `rw_semaphore`（但 Linux 不支持递归） |
 | `KMUTEX`（dispatcher mutex） | 可递归，有 owner，可与其他对象一起 `KeWaitForMultipleObjects` | 无直接对应 |
 | `KEVENT`/`KSEMAPHORE` | 可等待对象 | `completion`、`wait_event`、`semaphore` |
 | Rundown protection（`ExAcquireRundownProtection`） | 保护对象在使用者全部退出前不被删除 | `percpu_ref`、SRCU |
@@ -165,7 +165,22 @@ int main(void) {
 2. 若有调试器：**first-chance** 通知调试器。
 3. 返回用户态 `ntdll!KiUserExceptionDispatcher` → `RtlDispatchException`：先调用 **VEH**（Vectored Exception Handlers），然后沿调用栈找**帧式 handler**（`__except` 过滤器）。
 4. 过滤器返回 `EXCEPTION_EXECUTE_HANDLER` → **unwind**（执行中间帧的 `__finally`/C++ 析构）后跳到 handler；`EXCEPTION_CONTINUE_EXECUTION` → 用（可能被修改的）CONTEXT 恢复执行；`EXCEPTION_CONTINUE_SEARCH` → 继续往上找。
-5. 都不处理 → `UnhandledExceptionFilter`（`SetUnhandledExceptionFilter`）→ **second-chance** 给调试器 → WER（见后文）→ 进程终止。
+5. 都不处理 → 线程入口处的顶层 handler 调用 `UnhandledExceptionFilter`（可用 `SetUnhandledExceptionFilter` 定制）：有调试器时交给调试器做 **second-chance** 处理；否则走 WER（见后文）→ 进程终止。
+
+```mermaid
+flowchart TB
+    T["CPU trap 或 RaiseException"] --> K["KiDispatchException<br/>EXCEPTION_RECORD + CONTEXT"]
+    K --> D1{"调试器 first-chance 处理?"}
+    D1 -->|"是"| R["恢复执行"]
+    D1 -->|"否"| U["ntdll KiUserExceptionDispatcher<br/>RtlDispatchException"]
+    U --> V["VEH 链"]
+    V --> F["帧式 __except 过滤器<br/>沿栈查找"]
+    F -->|"EXECUTE_HANDLER"| W["unwind: __finally 与析构<br/>跳到 handler"]
+    F -->|"CONTINUE_EXECUTION"| R
+    F -->|"无人处理"| UEF["UnhandledExceptionFilter"]
+    UEF --> S["调试器 second-chance<br/>或 WER"]
+    S --> X["进程终止"]
+```
 
 x86 vs x64：x86 32 位 SEH 是**栈上链表**（`FS:[0]` 链，运行时开销 + 容易被溢出覆盖，所以有 SafeSEH/SEHOP）；x64/ARM64 是**表驱动**：编译器在 PE 的 `.pdata`（`RUNTIME_FUNCTION`）与 `.xdata`（`UNWIND_INFO`）中记录每个函数的 prolog 与 handler，零运行时开销 ≈ Linux 的 `.eh_frame`/DWARF CFI。JIT 生成的代码需调用 `RtlAddFunctionTable`/`RtlInstallFunctionTableCallback` 注册（≈ `__register_frame`）。MSVC 的 C++ 异常也是 SEH，异常码 `0xE06D7363`（"msc"）。内核同样使用 SEH（`ProbeForRead` + `__try` 访问用户内存 ≈ `copy_from_user` 的 exception table fixup）。
 
@@ -190,7 +205,7 @@ WNF 是内核里的**无注册发布/订阅**状态机制（Windows 8 起）：6
 
 ## 服务与 SCM vs systemd
 
-Service Control Manager（`services.exe`）由 wininit 启动，读取 `HKLM\SYSTEM\CurrentControlSet\Services\<name>` 中的配置（驱动也在这里，SCM 负责非 boot-start 驱动的加载）。
+Service Control Manager（`services.exe`）由 wininit 启动，读取 `HKLM\SYSTEM\CurrentControlSet\Services\<name>` 中的配置（驱动也在这里；boot/system-start 驱动由 winload 和 I/O 管理器加载，SCM 负责 auto-start 与按需启动的驱动）。
 
 | 值 | 含义 |
 |---|---|
@@ -201,7 +216,7 @@ Service Control Manager（`services.exe`）由 wininit 启动，读取 `HKLM\SYS
 | `DependOnService`/`DependOnGroup` | 依赖 |
 | `FailureActions` | 失败后重启/运行程序/重启电脑 |
 | `ServiceSidType`、`RequiredPrivileges` | 服务 SID 与最小特权集合 |
-| `ErrorControl` | 启动失败时是否进入 Last Known Good |
+| `ErrorControl` | 启动失败时的严重程度（忽略 / 记录 / 回退配置或失败） |
 
 ### 与 systemd 的对照
 
@@ -212,7 +227,7 @@ Service Control Manager（`services.exe`）由 wininit 启动，读取 `HKLM\SYS
 | `WantedBy=multi-user.target` | `Start=2`（Automatic） |
 | `After=`/`Requires=` | `DependOnService`（只有 "需要"，没有独立的排序语义） |
 | socket/path/dbus activation | Trigger-start（设备接入、IP 地址可用、域加入、防火墙端口、ETW 事件、组策略），`sc triggerinfo` |
-| `Restart=on-failure` | `sc failure x reset= 86400 actions= restart/5000/restart/5000//` |
+| `Restart=on-failure` | `sc failure x reset= 86400 actions= restart/5000/restart/5000/restart/5000` |
 | `User=`、`DynamicUser=` | `ObjectName`：LocalSystem、`NT AUTHORITY\LocalService`、`NetworkService`、virtual account `NT SERVICE\x`、gMSA |
 | `ProtectSystem=`、`CapabilityBoundingSet=` 等沙箱 | 服务 SID + restricted SID 类型、`RequiredPrivileges`、受保护服务（PPL） |
 | cgroup 跟踪进程 | 无；服务退出只看主进程；可自己用 Job object |
@@ -242,8 +257,8 @@ static DWORD WINAPI Ctrl(DWORD ctl, DWORD type, LPVOID data, LPVOID ctx) {
 }
 
 static void WINAPI SvcMain(DWORD argc, LPWSTR *argv) {
+    g_stop = CreateEventW(NULL, TRUE, FALSE, NULL);  // before any control can arrive
     g_h = RegisterServiceCtrlHandlerExW(L"MySvc", Ctrl, NULL);
-    g_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
     g_st.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
     g_st.dwCurrentState = SERVICE_RUNNING;
     SetServiceStatus(g_h, &g_st);
@@ -265,7 +280,7 @@ sc failure MySvc reset= 86400 actions= restart/5000
 sc start MySvc & sc query MySvc & sc qc MySvc
 ```
 
-SCM 对 `SetServiceStatus` 有超时（默认启动 30 s 未报告 RUNNING 即判失败，`ServicesPipeTimeout` 可调）；关机时服务只有有限时间（`SERVICE_CONTROL_PRESHUTDOWN` 可要更多）。
+SCM 有超时：服务进程须在约 30 s 内调用 `StartServiceCtrlDispatcher` 连上 SCM（`ServicesPipeTimeout` 可调），初始化较慢时要以 `SERVICE_START_PENDING` + `dwCheckPoint`/`dwWaitHint` 汇报进度，否则会被判为启动失败；关机时服务只有有限时间（`SERVICE_CONTROL_PRESHUTDOWN` 可要更多）。
 
 ## 任务计划程序 vs cron / systemd timers
 
@@ -290,8 +305,18 @@ ETW（Event Tracing for Windows）是贯穿内核与用户态的统一高性能�
 
 - **Provider**：产生事件的组件，用 GUID 标识。类型：manifest-based（`.man` + `mc.exe` 生成头文件）、**TraceLogging**（自描述，无需 manifest，推荐）、WPP（驱动的 printf 式追踪）、经典 MOF。内核本身是 "NT Kernel Logger"/SystemTraceProvider（进程、线程、映像加载、上下文切换、DPC/ISR、磁盘 I/O、文件 I/O、页错误、网络、syscall、采样 profile + 栈回溯）。
 - **Controller**：创建 session、启用 provider（`StartTrace`、`EnableTraceEx2`，按 level/keyword 过滤）。
-- **Session**：内核中 per-CPU 缓冲区（≈ ftrace ring buffer / perf mmap buffer），写入 `.etl` 文件或实时分发。系统同时最多 64 个 session。AutoLogger（注册表配置）在开机早期就启动 session。
+- **Session**：内核中 per-CPU 缓冲区（≈ ftrace ring buffer / perf mmap buffer），写入 `.etl` 文件或实时分发。默认最多 64 个并发 session（新版本可通过注册表调高，以官方文档为准）。AutoLogger（注册表配置）在开机早期就启动 session。
 - **Consumer**：`OpenTrace` + `ProcessTrace` 读取文件或实时 session；TDH API（`TdhGetEventInformation`）解析事件。
+
+```mermaid
+flowchart LR
+    C["Controller<br/>logman, wpr, StartTrace, EnableTraceEx2"] -.->|"创建 session, 启用 provider"| S
+    P1["Kernel provider<br/>SystemTraceProvider"] --> S
+    P2["User provider<br/>manifest, TraceLogging"] --> S
+    S["Session<br/>per-CPU buffers in kernel"] --> F["etl file"]
+    S --> RT["Real-time consumer<br/>ProcessTrace, Event Log, Sysmon"]
+    F --> A["Offline consumer<br/>WPA, PerfView, tracerpt"]
+```
 
 ```c
 #include <windows.h>
@@ -319,7 +344,8 @@ logman query providers | findstr /i kernel
 logman query -ets
 
 :: Record a user provider to a file, then convert to text/XML
-logman start mytrace -p Demo.MyApp -o my.etl -ets
+:: TraceLogging providers are not registered, so pass the GUID, not the name
+logman start mytrace -p {3970F9CF-2C0C-4F11-B1CC-E3A1E9958833} -o my.etl -ets
 logman stop mytrace -ets
 tracerpt my.etl -o my.xml -of XML
 
@@ -341,13 +367,13 @@ xperf -d out.etl
 | `perf record -a -g` | `wpr -start CPU` / `xperf -on ... -stackwalk` |
 | `perf report` / flamegraph | WPA、PerfView |
 | ftrace function tracer | 无等价物（不能动态挂任意内核函数） |
-| kprobes/uprobes、eBPF | 基本无；**DTrace for Windows**（Windows 10 1903+ 可选安装，`dtrace.exe`，需启用 `bcdedit /set dtrace on`）提供 syscall/fbt/ETW provider；eBPF for Windows 项目目前主要面向网络钩子 |
+| kprobes/uprobes、eBPF | 基本无；**DTrace for Windows**（Windows 10 1903 引入、当前版本要求 2004+（以官方文档为准），需单独安装，`dtrace.exe`，需启用 `bcdedit /set dtrace on`）提供 syscall/fbt/ETW provider；eBPF for Windows 项目目前主要面向网络钩子 |
 | `strace` | 无官方；Process Monitor、API Monitor、ETW syscall 事件、`NtTrace` 等第三方 |
 | `trace-cmd`/`perf` 文件 | `.etl` 文件 |
 | journald | Event Log（ETW 消费者） |
 | `auditd` | Security 日志 + Sysmon |
 
-ETW 最大的优势是**默认就在**：所有系统组件都有 provider，生产环境无需重编译即可开启；最大的劣势是**不可编程**：只能开关 provider/keyword，不能像 eBPF 那样在内核里聚合或自定义过滤逻辑（Windows 10 起有 provider 侧的 PID/exe/event ID 过滤器，`EVENT_FILTER_DESCRIPTOR`）。
+ETW 最大的优势是**默认就在**：所有系统组件都有 provider，生产环境无需重编译即可开启；最大的劣势是**不可编程**：只能开关 provider/keyword，不能像 eBPF 那样在内核里聚合或自定义过滤逻辑（Windows 8.1/10 起可通过 `EVENT_FILTER_DESCRIPTOR` 按 PID/exe/event ID 等过滤）。
 
 ## WER 与用户态崩溃转储 ≈ core dump
 
@@ -389,6 +415,18 @@ reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps" /v 
 
 ## 启动与关机（简述）
 
+```mermaid
+flowchart TB
+    FW["UEFI firmware<br/>Secure Boot"] --> BM["bootmgfw.efi<br/>reads BCD"]
+    BM --> WL["winload.efi<br/>ntoskrnl, hal, SYSTEM hive, boot-start drivers"]
+    WL --> KI["ntoskrnl Phase 0 / Phase 1<br/>system-start drivers"]
+    KI --> SM["smss.exe"]
+    SM --> S0["Session 0: csrss.exe + wininit.exe"]
+    SM --> S1["Session 1: csrss.exe + winlogon.exe"]
+    S0 --> SV["services.exe, lsass.exe"]
+    S1 --> LU["LogonUI, userinit.exe, explorer.exe"]
+```
+
 | 阶段 | Windows | Linux |
 |---|---|---|
 | 固件 | UEFI（Secure Boot 校验 bootmgr 签名） | UEFI + shim/GRUB |
@@ -401,7 +439,7 @@ reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps" /v 
 
 - **关机**：`ExitWindowsEx`/`InitiateShutdown` → csrss 向每个 GUI 进程发 `WM_QUERYENDSESSION`/`WM_ENDSESSION`、向控制台进程发 `CTRL_SHUTDOWN_EVENT`（超时后强杀）→ winlogon → SCM 发 `SERVICE_CONTROL_PRESHUTDOWN`/`SHUTDOWN` → 内核 `NtShutdownSystem`（刷缓存、通知驱动 `IRP_MJ_SHUTDOWN`、关电源）。
 - **Fast Startup**（混合关机）：关机时注销用户但让 session 0 内核 **休眠**到 `hiberfil.sys`，下次 "开机" 实际是恢复 —— 所以 "关机再开机" 不等于 "重启"，驱动问题排查时要用重启。
-- **Last Known Good / 安全模式 / WinRE**：`bcdedit /set {current} safeboot minimal`；WinRE 位于恢复分区 ≈ rescue initramfs。
+- **安全模式 / WinRE**（Last Known Good 自 Windows 8 起默认不再提供）：`bcdedit /set {current} safeboot minimal`；WinRE 位于恢复分区 ≈ rescue initramfs。
 - 启动诊断：`bcdedit /set bootlog yes`（`ntbtlog.txt`）、WPR 的 boot trace（`wpr -start GeneralProfile -onoffscenario boot`）、Event Log `Microsoft-Windows-Diagnostics-Performance/Operational`（≈ `systemd-analyze`）。
 
 ## Windows Update 与组件服务（简述）
@@ -409,7 +447,7 @@ reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps" /v 
 - **CBS**（Component Based Servicing）+ `TrustedInstaller.exe`（Windows Modules Installer 服务）负责安装/卸载系统组件与更新 ≈ dpkg/rpm 的事务层。
 - **WinSxS**（`C:\Windows\WinSxS`）：组件存储，保存所有系统组件的各版本；`System32` 中的文件大多是到 WinSxS 的**硬链接**，所以 Explorer 显示的 WinSxS 大小严重高估。清理：`DISM /Online /Cleanup-Image /StartComponentCleanup`；分析：`DISM /Online /Cleanup-Image /AnalyzeComponentStore`。
 - 修复：`sfc /scannow`（按组件存储校验系统文件 ≈ `rpm -Va`/`debsums` + 修复）、`DISM /Online /Cleanup-Image /RestoreHealth`（从 Windows Update 修复组件存储本身）。
-- **为什么 Windows 更新总要重启**：Windows 上被映射/打开的文件（DLL、exe，image section 的 `FILE_SHARE_DELETE` 缺失）通常不能被删除或覆盖，而 Linux 可以 unlink 旧文件、放入新文件，旧进程继续用旧 inode。Windows 只能用 `MoveFileEx(..., MOVEFILE_DELAY_UNTIL_REBOOT)`（写入 `PendingFileRenameOperations`，由 smss 在下次启动早期执行）或在 "更新中，请勿关机" 阶段由 CBS 完成 pending 操作。（POSIX 删除语义 `FILE_DISPOSITION_POSIX_SEMANTICS` 在 Windows 10 1709+ 的 NTFS 上部分缓解了这个问题，见 [文件系统与缓存](07-filesystem-cache.md)。）
+- **为什么 Windows 更新总要重启**：Windows 上正被作为 image 映射的 exe/DLL 不能被删除或覆盖写（文件系统发现存在 image section 会拒绝；不过通常允许重命名），而 Linux 可以 unlink 旧文件、放入新文件，旧进程继续用旧 inode。Windows 只能用 `MoveFileEx(..., MOVEFILE_DELAY_UNTIL_REBOOT)`（写入 `PendingFileRenameOperations`，由 smss 在下次启动早期执行）或在 "更新中，请勿关机" 阶段由 CBS 完成 pending 操作。（POSIX 删除语义 `FILE_DISPOSITION_POSIX_SEMANTICS` 在 Windows 10 1709+ 的 NTFS 上部分缓解了这个问题，见 [文件系统与缓存](07-filesystem-cache.md)。）
 - Hotpatch（Windows Server 2022 Azure Edition、Windows 11 企业版部分场景）可在不重启的情况下打部分补丁 ≈ livepatch/kpatch。
 - 日志：`%SystemRoot%\Logs\CBS\CBS.log`、`Get-WindowsUpdateLog`（把 ETW 日志转为文本）。
 

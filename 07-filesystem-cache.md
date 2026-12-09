@@ -16,10 +16,21 @@ Linux 只有一种路径：`/` 开头、`/` 分隔，内核原样解析。Window
 | `\\?\UNC\server\share\f` | 不做规范化的长 UNC 路径 | `\??\UNC\server\share\f` |
 | `\\.\PhysicalDrive0`、`\\.\COM1`、`\\.\pipe\x` | Win32 设备命名空间（做规范化） | `\??\PhysicalDrive0` |
 | `\\?\Volume{guid}\` | 卷 GUID 路径，不需要盘符 | `\??\Volume{guid}\` |
-| `\\?\GLOBALROOT\Device\HarddiskVolume3\f` | 直接从对象管理器根目录开始 | `\Device\HarddiskVolume3\f` |
+| `\\?\GLOBALROOT\Device\HarddiskVolume3\f` | 直接从对象管理器根目录开始 | `\??\GLOBALROOT\Device\...`（`GLOBALROOT` 是指向根的符号链接，最终即 `\Device\HarddiskVolume3\f`） |
 
 - `\??` 是一个虚拟目录：先查当前登录会话的 DosDevices，再查 `\GLOBAL??`。`C:` 实际上是 `\GLOBAL??\C:` 这个**符号链接对象**，指向 `\Device\HarddiskVolume3`。可以用 WinObj 或 `QueryDosDevice` 查看。所以盘符可以按登录会话区分（`subst`、网络映射盘就是这样实现的），这一点和 Linux 的 mount namespace 有点像。
 - Native API（`NtCreateFile`）接收的是 `OBJECT_ATTRIBUTES` 里的 NT 路径（`UNICODE_STRING`，长度不超过 32767 个字符，可以包含 NUL）。Win32 层多出来的限制和怪规则都来自转换这一步。
+
+```mermaid
+flowchart TB
+    A["CreateFileW: C:\dir\f.txt"] --> B["ntdll RtlDosPathNameToNtPathName_U<br/>规范化为 \??\C:\dir\f.txt"]
+    B --> C["NtCreateFile<br/>OBJECT_ATTRIBUTES"]
+    C --> D["对象管理器: \?? 先查会话 DosDevices<br/>再查 \GLOBAL??"]
+    D --> E["符号链接 C: 指向 \Device\HarddiskVolume3"]
+    E --> F["I/O 管理器: 卷设备对象<br/>经 VPB 找到 NTFS 卷设备"]
+    F --> G["NTFS 解析剩余路径 \dir\f.txt"]
+```
+
 - **MAX_PATH = 260**：这是 Win32 层的限制。Windows 10 1607 起可以放宽，但要同时满足两个条件：注册表 `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled=1`，且程序清单里写了 `<longPathAware>true</longPathAware>`。两个条件缺一个，就只能用 `\\?\` 前缀。Explorer 和很多老程序到现在仍然不支持长路径。
 - **不区分大小写，但保留大小写**：NTFS 按 `$UpCase` 表比较文件名，系统默认用不区分大小写的方式打开。Windows 10 1803 起支持**按目录开启大小写敏感**，主要给 WSL 用：`fsutil file setCaseSensitiveInfo D:\src enable`（API 是 `SetFileInformationByHandle(FileCaseSensitiveInfo)`）。这个标志不会被已有子目录继承，新建子目录时才继承。在这样的目录里放 `Makefile` 和 `makefile` 两个文件，不认识这个标志的 Win32 程序会出问题。
 - **保留名**：`CON PRN AUX NUL COM1–9 LPT1–9` 在**任何目录**下都指向设备，传统规则下带扩展名也一样（`nul.txt` 仍然是 NUL 设备）。Windows 11 对带扩展名的情况放宽了一部分（具体规则未核实）。另外，文件名不能以空格或 `.` 结尾（规范化会去掉），不能包含 `<>:"|?*`。`:` 用来表示 ADS，见下文。`\\?\` 前缀可以绕过这些限制建出"怪名字"文件，之后普通工具删不掉。
@@ -36,7 +47,7 @@ Linux 只有一种路径：`/` 开头、`/` 分隔，内核原样解析。Window
 | `/etc/fstab` | 注册表 `HKLM\SYSTEM\MountedDevices` 保存 卷签名→盘符 的映射 |
 | `blkid`/`lsblk` | `mountvol`、`Get-Volume`、`Get-Partition`、`diskpart`、`fsutil fsinfo volumeinfo C:` |
 | bind mount | 没有直接对应的东西：目录 junction 最接近；容器用 bindflt.sys 过滤驱动实现（[虚拟化与容器](12-virtualization-containers.md)） |
-| `umount -l` | `FSCTL_DISMOUNT_VOLUME`（要先 `FSCTL_LOCK_VOLUME`），卷上有打开的句柄时会失败 |
+| `umount` / `umount -f` | 先 `FSCTL_LOCK_VOLUME`（卷上有其他打开的句柄时失败），再 `FSCTL_DISMOUNT_VOLUME`；不加锁直接 dismount 是强制卸载，其他句柄随之失效 |
 
 ## 共享模式：强制锁才是默认行为
 
@@ -52,6 +63,7 @@ Linux 只有一种路径：`/` 开头、`/` 分隔，内核原样解析。Window
 HANDLE h = CreateFileW(L"C:\\tmp\\x.dat", DELETE,
                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                        NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+if (h == INVALID_HANDLE_VALUE) return GetLastError();   // e.g. ERROR_SHARING_VIOLATION
 FILE_DISPOSITION_INFO_EX di = { FILE_DISPOSITION_FLAG_DELETE |
                                 FILE_DISPOSITION_FLAG_POSIX_SEMANTICS };
 if (!SetFileInformationByHandle(h, FileDispositionInfoEx, &di, sizeof di))
@@ -77,7 +89,7 @@ CloseHandle(h);
 
 ### MFT 与文件记录
 
-- **在 NTFS 里一切都是文件**，元数据也一样：`$MFT`（主文件表）、`$MFTMirr`、`$LogFile`（元数据重做/撤销日志，作用类似 ext4 的 jbd2，**只记录元数据**）、`$Volume`、`$AttrDef`、`$Bitmap`（簇分配位图）、`$Boot`、`$BadClus`、`$Secure`（共享的安全描述符库）、`$UpCase`、`$Extend\{$ObjId,$Quota,$Reparse,$UsnJrnl,$RmMetadata}`。用 `\\?\C:\$MFT` 打不开，但可以用 `fsutil file layout C:\$Mft` 或 nfi 等工具查看。
+- **在 NTFS 里一切都是文件**，元数据也一样：`$MFT`（主文件表）、`$MFTMirr`、`$LogFile`（元数据重做/撤销日志，作用类似 ext4 的 jbd2，**只记录元数据**）、`$Volume`、`$AttrDef`、`$Bitmap`（簇分配位图）、`$Boot`、`$BadClus`、`$Secure`（共享的安全描述符库）、`$UpCase`、`$Extend\{$ObjId,$Quota,$Reparse,$UsnJrnl,$RmMetadata}`。这些元数据文件不能像普通文件那样打开，要用 `fsutil`、nfi 或直接读卷的工具查看。
 - MFT 是一个数组，每项是一条 **文件记录**（file record），大小 1 KB（4Kn 磁盘上是 4 KB）。**文件引用号**（file reference）= 48 位记录号 + 16 位序列号。记录被复用时序列号加 1，这样旧引用会自动失效。Linux 的 inode 号没有这个代号机制。
 - 一个文件 = 一组 **属性**：`$STANDARD_INFORMATION`（时间戳、属性位）、`$FILE_NAME`（**可以有多个**：硬链接各占一个，8.3 短名也占一个；每个都带父目录引用）、`$DATA`、`$INDEX_ROOT/$INDEX_ALLOCATION`（目录的 B+ 树，以文件名为键）、`$REPARSE_POINT`、`$OBJECT_ID`、`$EA` 等。
 - **驻留（resident）属性**：数据直接存在 MFT 记录里。小文件（大约几百字节以内）的内容整个放在 MFT 里，不占用数据簇，和 ext4 的 inline data 类似。属性变大后改为**非驻留**，用 run list（VCN→LCN 的区段映射，等同于 ext4 的 extent）描述。
@@ -117,7 +129,7 @@ dir /r                              # cmd: show streams
 
 - **创建符号链接需要 `SeCreateSymbolicLinkPrivilege`**，默认只有管理员有。Windows 10 1703 起，打开**开发者模式**后，可以加 `SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE` 以普通用户身份创建。Git for Windows 的 `core.symlinks` 依赖这个功能。Junction 不需要特权，所以很多工具改用 junction。
 - 符号链接分**文件**和**目录**两种（`mklink` 和 `mklink /D`），创建时就要确定，指向的目标类型不对就打不开。Linux 没有这个区分。
-- 远程符号链接的解析策略由 `fsutil behavior query SymlinkEvaluation`（L2L/L2R/R2L/R2R）控制，默认禁止 R2L（远程链接指向本地），这是出于安全考虑。
+- 远程符号链接的解析策略由 `fsutil behavior query SymlinkEvaluation`（L2L/L2R/R2L/R2R）控制，默认只开启 L2L 和 L2R，R2L（远程链接指向本地）和 R2R 默认禁用，这是出于安全考虑。
 - `lstat` 的对应做法是 `CreateFile(..., FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)` 打开链接本身，再用 `FSCTL_GET_REPARSE_POINT` 读出目标。查看：`fsutil reparsepoint query p`，`dir /AL`。
 
 ### 文件 ID、对象 ID
@@ -170,6 +182,24 @@ Windows 的 Cache Manager（`Cc*`）是**虚拟块缓存**：
 2. 每次 `ReadFile` 都会走到文件系统，再到 `CcCopyRead`。Cache Manager 按 **256 KB 的视图（VACB）** 把文件映射到系统地址空间，然后简单地 `memcpy` 给用户缓冲区。
 3. memcpy 触发缺页，缺页由**内存管理器**处理：通过页错误发出 **paging I/O** 读盘。这个 IRP 带有 `IRP_PAGING_IO | IRP_NOCACHE` 标志，会回到文件系统，再往下发到磁盘。也就是说，同一个文件系统驱动会被调用两次：一次是缓存 I/O，一次是非缓存的分页 I/O。写驱动的人必须处理这种递归。
 4. 物理页留在哪里、何时被回收，**完全由内存管理器决定**（working set、standby list、modified list）。Cache Manager 只管"哪些虚拟视图映射着"。系统缓存本身也有一个 working set。
+
+```mermaid
+sequenceDiagram
+    participant App as App
+    participant FS as NTFS
+    participant Cc as CacheManager
+    participant Mm as MemoryManager
+    participant Disk as DiskStack
+    App->>FS: ReadFile cached IRP_MJ_READ
+    FS->>Cc: CcCopyRead
+    Cc->>Cc: map 256 KB VACB view, memcpy
+    Cc->>Mm: page fault on view
+    Mm->>FS: paging I/O IRP_PAGING_IO and IRP_NOCACHE
+    FS->>Disk: noncached read
+    Disk-->>Mm: pages in, PTE valid
+    Mm-->>Cc: fault resolved, memcpy continues
+    Cc-->>App: data copied to user buffer
+```
 
 所以：
 - **映射文件和 `ReadFile` 天然一致**：两者共享同一个 section 和同一批物理页（prototype PTE）。这一点和 Linux 统一的 page cache 效果相同，只是实现方式不同。唯一例外是**非缓存 I/O**（`FILE_FLAG_NO_BUFFERING`）和映射视图混用时，需要自己 flush 或 purge。

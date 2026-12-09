@@ -58,11 +58,28 @@ if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE /*inherit handles*/,
 
 ### 进程创建流程（简版）
 
+```mermaid
+sequenceDiagram
+    participant P as 父进程 kernelbase
+    participant K as 内核 NtCreateUserProcess
+    participant C as csrss
+    participant T as 新进程初始线程
+    P->>P: CreateProcessInternalW 校验参数、处理属性列表
+    P->>K: NtCreateUserProcess
+    K->>K: 打开映像、建 section、EPROCESS、地址空间
+    K->>K: 映射 ntdll 与映像、建 PEB、挂起的初始线程与 TEB
+    K-->>P: 进程与线程句柄
+    P->>C: ALPC 通知 csrss 登记新进程/线程
+    P->>T: ResumeThread，除非 CREATE_SUSPENDED
+    T->>T: LdrInitializeThunk 加载器初始化、DllMain
+    T->>T: RtlUserThreadStart 到 mainCRTStartup 到 main
+```
+
 `CreateProcessW` → `kernelbase!CreateProcessInternalW`：
 
 1. 校验参数、转换优先级类、处理 `STARTUPINFOEX` 属性列表。
-2. 打开映像并检查（IFEO 注册表 `Image File Execution Options\<exe>`，若有 `Debugger` 值则改为启动调试器——这是一种经典劫持点）。
-3. `NtCreateUserProcess`（一个系统调用完成大部分工作）：打开文件、创建 section（映像映射）、创建 `EPROCESS`、地址空间、映射 ntdll 与映像、创建 PEB、创建初始线程（挂起态）及其栈和 TEB。
+2. `NtCreateUserProcess`（一个系统调用完成大部分工作）：打开映像文件、创建 section（映像映射）、创建 `EPROCESS`、地址空间、映射 ntdll 与映像、创建 PEB、创建初始线程（挂起态）及其栈和 TEB。
+3. 打开映像时会检查 IFEO 注册表 `Image File Execution Options\<exe>`：若有 `Debugger` 值，`NtCreateUserProcess` 不建进程而是带回该信息，由 kernelbase 改为启动调试器并把原命令行作为参数——这是一种经典劫持点。
 4. 回到用户态通知 csrss（Windows 子系统）登记新进程/线程，处理 SxS manifest 等。
 5. 若未指定 `CREATE_SUSPENDED`，恢复初始线程。初始线程从 `ntdll!LdrInitializeThunk` 开始：加载器初始化（下节），然后跳到 `RtlUserThreadStart` → 映像入口（CRT 的 `mainCRTStartup`/`wmainCRTStartup`）→ `main`。
 
@@ -80,7 +97,7 @@ ETW 的 `Microsoft-Windows-Kernel-Process` provider、Process Monitor 的 Proces
 
 ## 环境变量与当前目录
 
-- 环境块是 `PEB` 里一段 `NAME=VALUE\0...\0\0` 的 UTF-16 内存，`GetEnvironmentVariableW`/`SetEnvironmentVariableW` 操作它。变量名**大小写不敏感**（`Path` 与 `PATH` 是同一个）。CRT 的 `getenv`/`_putenv` 另有一份副本，和 Win32 环境块会不同步——混用是坑。
+- 环境块是 `PEB` 里一段 `NAME=VALUE\0...\0\0` 的 UTF-16 内存，`GetEnvironmentVariableW`/`SetEnvironmentVariableW` 操作它。变量名**大小写不敏感**（`Path` 与 `PATH` 是同一个）。CRT 启动时把环境复制了一份给 `getenv` 用：`_putenv` 会同时更新两边，但直接 `SetEnvironmentVariableW` 改的值 `getenv` 看不到——混用是坑。
 - 系统/用户级默认环境存于注册表（`HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`、`HKCU\Environment`），Explorer 在收到 `WM_SETTINGCHANGE` 时刷新；已运行的进程不受影响。
 - **当前目录是进程级**（和 Linux 一样，但没有 `CLONE_FS` 那种按线程分开的选项），多线程里 `SetCurrentDirectory` 会影响所有线程的相对路径解析。
 - **每个盘符各有一个当前目录**：cmd 通过隐藏环境变量 `=C:`、`=D:` 记住它们；`D:foo.txt`（无反斜杠）表示"D 盘当前目录下的 foo.txt"。路径语义细节见 [文件系统](07-filesystem-cache.md)。
@@ -151,7 +168,7 @@ Linux 信号身兼数职：异步通知（`SIGTERM/SIGINT/SIGCHLD`）、同步�
 | Linux 信号用途 | Windows 机制 |
 |---|---|
 | `SIGINT`/`SIGQUIT`（Ctrl+C/Ctrl+\） | 控制台控制事件 `CTRL_C_EVENT`/`CTRL_BREAK_EVENT`，处理函数由 `SetConsoleCtrlHandler` 注册，**在一个新注入的线程里**执行 |
-| `SIGHUP`、关机时 `SIGTERM` | `CTRL_CLOSE_EVENT`、`CTRL_LOGOFF_EVENT`、`CTRL_SHUTDOWN_EVENT`（后两者只发给服务/无窗口程序）；GUI 程序收 `WM_CLOSE`/`WM_QUERYENDSESSION`；服务收 SCM 的 `SERVICE_CONTROL_STOP` |
+| `SIGHUP`、关机时 `SIGTERM` | `CTRL_CLOSE_EVENT`、`CTRL_LOGOFF_EVENT`、`CTRL_SHUTDOWN_EVENT`（后两者只有未加载 user32/gdi32 的控制台进程和服务才收得到）；GUI 程序收 `WM_CLOSE`/`WM_QUERYENDSESSION`；服务收 SCM 的 `SERVICE_CONTROL_STOP` |
 | `kill(pid, SIGTERM)` 给任意进程 | 没有通用的"礼貌请求退出"。只能：对 GUI 发 `WM_CLOSE`；对同控制台进程组 `GenerateConsoleCtrlEvent`；或自定义命名事件/管道 |
 | `SIGKILL` | `TerminateProcess` |
 | `SIGSTOP`/`SIGCONT` | 无公开 API；`NtSuspendProcess`/`NtResumeProcess`（未文档化，Process Explorer 的 Suspend 用它）、Job 的 freeze（内部）、逐线程 `SuspendThread` |
@@ -170,6 +187,16 @@ static BOOL WINAPI OnCtrl(DWORD type) {
     return FALSE;
 }
 SetConsoleCtrlHandler(OnCtrl, TRUE);
+```
+
+```mermaid
+flowchart LR
+    Trap["CPU trap"] --> KDE["内核 KiDispatchException"]
+    KDE --> KUED["ntdll!KiUserExceptionDispatcher"]
+    KUED --> VEH["VEH<br/>AddVectoredExceptionHandler"]
+    VEH -->|"未处理"| SEH["基于帧的 SEH<br/>x64 查 .pdata unwind 表"]
+    SEH -->|"未处理"| UEF["UnhandledExceptionFilter"]
+    UEF --> WER["WER 生成转储并终止"]
 ```
 
 SEH 要点：异常由 CPU trap → 内核 `KiDispatchException` → 回到用户态 `ntdll!KiUserExceptionDispatcher` → 先 VEH、再基于栈帧的 SEH（x64 上是基于表的 unwind 信息 `.pdata`，非 x86 的 `fs:[0]` 链表）→ 未处理则走 `UnhandledExceptionFilter` → WER（Windows Error Reporting）生成转储并终止。与信号处理函数相比，SEH 处理器运行在出错线程的原栈上、可以安全 unwind（C++ 异常在 MSVC 中就是建在 SEH 之上的），也没有"async-signal-safe"的限制——因为它是同步的。崩溃转储收集见 [工具与调试](13-tools-debugging.md)。
@@ -228,7 +255,7 @@ Linux 的普通任务用 CFS（6.6 起是 EEVDF）按虚拟运行时间公平分
 - **I/O 完成提升**：驱动在 `IoCompleteRequest` 时指定提升量（磁盘 1、网络 2、键盘/鼠标 6、声卡 8 等）。
 - **等待事件/信号量后的唤醒提升**（通常 +1）。
 - **前台进程**的线程在等待完成后获得额外提升；GUI 线程收到窗口消息时提升。
-- **CPU 饥饿**：平衡集管理器（Balance Set Manager）每秒扫描，就绪超过约 4 秒的线程提升到 15 跑一个 quantum。
+- **CPU 饥饿**：平衡集管理器（Balance Set Manager）每秒扫描，就绪超过约 4 秒的线程提升到 15，并给它相当于 3 个 quantum 单位的时间，用完立即回落。
 - **锁所有权提升**、**自动提升（AutoBoost）**：缓解优先级反转（Linux 对应 PI futex/rt_mutex）。
 - **MMCSS**（Multimedia Class Scheduler Service，`AvSetMmThreadCharacteristics(L"Pro Audio", ...)`）：把多媒体线程临时提到实时区。
 
@@ -289,7 +316,7 @@ ResumeThread(pi.hThread);
 
 **Silo**：Job 的扩展。Application silo 用于 Desktop Bridge/打包应用；**Server silo** 为 Windows Server 容器提供对象命名空间、注册表、网络等的隔离——这是 Windows 版的"namespaces"，与 Job（≈ cgroups）组合成容器。详见 [虚拟化与容器](12-virtualization-containers.md)。
 
-观察：Process Explorer 中 Job 内的进程默认棕色高亮，属性页有 Job 标签；WinDbg `!job`；`Get-CimInstance Win32_Process` 拿不到 Job 信息，需 API。
+观察：Process Explorer 可以给 Job 内的进程配置颜色高亮（Options → Configure Colors → Jobs），属性页有 Job 标签；WinDbg `!job`；`Get-CimInstance Win32_Process` 拿不到 Job 信息，需 API。
 
 ## APC：最接近"信号"的东西
 

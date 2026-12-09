@@ -2,19 +2,17 @@
 
 Linux 上的“组件化 + 进程间对象调用 + 系统管理接口”分散在 D-Bus、gRPC、`.so`、`/proc`/`/sys`、udev 里；Windows 把它们统一压在一条栈上：**MS-RPC → COM/DCOM → WMI**（以及 COM 的现代化版本 WinRT）。不懂 COM，你几乎读不懂任何 Windows 管理/Shell/多媒体/DirectX 代码。
 
-```
-  PowerShell (Get-CimInstance) / C++ client / VBScript
-                 │ COM (IWbemServices ...)
-  ┌──────────────▼───────────────┐
-  │ WMI (winmgmt, wmiprvse.exe)  │   ← 管理层：CIM 对象模型 + WQL
-  ├──────────────────────────────┤
-  │ COM / DCOM (combase.dll,     │   ← 对象模型：接口、引用计数、apartment、激活
-  │   RPCSS, DcomLaunch)         │
-  ├──────────────────────────────┤
-  │ MS-RPC (rpcrt4.dll)          │   ← 传输：NDR 编组、端点映射
-  ├──────────────────────────────┤
-  │ ALPC | named pipe | TCP | HTTP│  ← 传输层（ALPC 见 04-sync-ipc.md）
-  └──────────────────────────────┘
+```mermaid
+flowchart TB
+    Client["PowerShell Get-CimInstance / C++ client / VBScript"]
+    WMI["WMI: winmgmt + wmiprvse.exe<br/>管理层：CIM 对象模型 + WQL"]
+    COM["COM / DCOM: combase.dll, RPCSS, DcomLaunch<br/>对象模型：接口、引用计数、apartment、激活"]
+    RPC["MS-RPC: rpcrt4.dll<br/>NDR 编组、端点映射"]
+    Trans["传输层：ALPC / named pipe / TCP / HTTP<br/>ALPC 见 04-sync-ipc.md"]
+    Client -->|"COM: IWbemServices ..."| WMI
+    WMI --> COM
+    COM --> RPC
+    RPC --> Trans
 ```
 
 ## 1. MS-RPC：Windows 的“gRPC”，但早了 25 年
@@ -101,6 +99,7 @@ Linux 没有对应物。最接近的是“C++ 纯虚类 + `extern "C"` 工厂函
 
 ```c
 // What the C++ "interface" really is at the ABI level (C view, as in <unknwn.h>)
+typedef struct IUnknown IUnknown;
 typedef struct IUnknownVtbl {
     HRESULT (STDMETHODCALLTYPE *QueryInterface)(IUnknown* This, REFIID riid, void** ppv);
     ULONG   (STDMETHODCALLTYPE *AddRef)(IUnknown* This);
@@ -166,6 +165,24 @@ In-proc DLL 必须导出：`DllGetClassObject`、`DllCanUnloadNow`，通常还�
 - **RPCSS**（Remote Procedure Call，svchost）：Endpoint Mapper + COM 的 SCM（Service Control Manager for COM，负责 OXID 解析、对象导出、远程激活、跨进程引用的 ping/垃圾回收）。它不能停，停了系统基本不可用。
 - **DcomLaunch**（DCOM Server Process Launcher）：真正以正确身份 `CreateProcess` 出 COM 服务器进程（包括 `dllhost.exe`、`wmiprvse.exe`、各种 broker）。在 Process Explorer 里看 `svchost.exe -k DcomLaunch` 的子进程就是一棵“COM 激活树”。
 
+Out-of-proc 激活的大致流程（简化）：
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant S as RPCSS
+    participant L as DcomLaunch
+    participant E as Server EXE
+    C->>S: CoCreateInstance with CLSCTX_LOCAL_SERVER
+    S->>S: 查注册表 CLSID / AppID，检查 LaunchPermission
+    S->>L: 需要启动服务器进程
+    L->>E: CreateProcess foo.exe -Embedding，按 RunAs 身份
+    E->>S: CoRegisterClassObject 登记 class factory
+    S-->>C: 返回编组后的 class factory 引用
+    C->>E: IClassFactory CreateInstance，经 proxy/stub 走 ALPC RPC
+    E-->>C: 新对象的接口指针，客户端拿到 proxy
+```
+
 ### Apartment：COM 最难的部分
 
 COM 用 **apartment** 描述“对象期望被哪些线程调用”。线程必须先 `CoInitializeEx` 进入一个 apartment：
@@ -181,7 +198,7 @@ COM 用 **apartment** 描述“对象期望被哪些线程调用”。线程必�
 - 跨 apartment/跨进程时，调用方拿到的是 **proxy**，被调方有 **stub**；它们由 MIDL 从 IDL 生成（proxy/stub DLL，注册在 `HKCR\Interface\{iid}\ProxyStubClsid32`），或者由 oleaut32 的**类型库编组器**（universal marshaler）根据 `.tlb` 在运行时生成。没有 proxy/stub 的接口跨 apartment 时 QI 会返回 `E_NOINTERFACE`——经典坑。
 - 类比：Qt 的 `QObject` 线程亲和性 + `Qt::QueuedConnection`，或 GLib 的 `GMainContext`。STA 就是“对象绑定在一个跑事件循环的线程上，其他线程的调用变成投递事件”。区别是 COM 把这件事做到了 ABI 层，调用者完全看不出是同步直调还是被编组。
 - UI 线程（Shell、剪贴板、拖放、`IFileOpenDialog`）都需要 STA；后台工作线程一般用 MTA。
-- 观察：WinDbg `!comcalls`/`!rpcexts`（较老）、Process Explorer 里能看到隐藏窗口 `OleMainThreadWndClass`；`CoGetApartmentType` 查询当前线程。
+- 观察：WinDbg 的 `!rpcexts.*` 扩展（较老，可用性以文档为准）、Process Explorer 里能看到隐藏窗口 `OleMainThreadWndClass`；`CoGetApartmentType` 查询当前线程。
 
 ### 自动化类型：BSTR / VARIANT / SAFEARRAY / IDispatch
 
@@ -274,19 +291,17 @@ WMI（Windows Management Instrumentation）是 DMTF WBEM/CIM 标准的微软实�
 
 ### 架构
 
-```
- Management app (PowerShell / C++ / wmic / SCCM ...)
-        │  COM: IWbemLocator → IWbemServices
- ┌──────▼──────────────────────────────────────────────┐
- │ CIMOM = winmgmt service (svchost, wmisvc.dll)       │
- │   CIM repository: %SystemRoot%\System32\wbem\Repository │
- └──────┬──────────────────────────────────────────────┘
-        │  COM (provider = COM server)
- ┌──────▼──────────────────────────────┐
- │ wmiprvse.exe (provider host)        │  cimwin32.dll, ntevt.dll, stdprov.dll, wmiprov.dll ...
- └──────┬──────────────────────────────┘
-        ▼
-  kernel / drivers (WMI IRPs: IRP_MJ_SYSTEM_CONTROL), registry, event log, perf counters ...
+```mermaid
+flowchart TB
+    App["Management app<br/>PowerShell / C++ / wmic / SCCM ..."]
+    CIMOM["CIMOM = winmgmt 服务<br/>svchost, wmisvc.dll"]
+    Repo[("CIM repository<br/>%SystemRoot%\System32\wbem\Repository")]
+    Prv["wmiprvse.exe provider host<br/>cimwin32.dll, ntevt.dll, stdprov.dll, wmiprov.dll ..."]
+    Src["kernel / drivers: WMI IRP IRP_MJ_SYSTEM_CONTROL<br/>registry, event log, perf counters ..."]
+    App -->|"COM: IWbemLocator → IWbemServices"| CIMOM
+    CIMOM --- Repo
+    CIMOM -->|"COM: provider = COM server"| Prv
+    Prv --> Src
 ```
 
 - **CIM / 类模型**：面向对象 schema，带继承：`CIM_ManagedSystemElement → CIM_LogicalElement → CIM_Process → Win32_Process`。类有属性、方法（`Win32_Process.Create`、`Win32_Service.StopService`）、限定符（qualifier）。
@@ -302,7 +317,7 @@ SQL 子集，只读查询：
 ```sql
 SELECT Name, ProcessId, CommandLine FROM Win32_Process WHERE Name LIKE 'chrome%'
 SELECT * FROM Win32_Service WHERE StartMode = 'Auto' AND State <> 'Running'
-ASSOCIATORS OF {Win32_Service.Name='Winmgmt'} WHERE ResultClass = Win32_Process   -- relationship traversal
+ASSOCIATORS OF {Win32_LogicalDisk.DeviceID='C:'} WHERE ResultClass = Win32_DiskPartition  -- relationship traversal
 -- Events:
 SELECT * FROM __InstanceCreationEvent WITHIN 2 WHERE TargetInstance ISA 'Win32_Process'  -- polling every 2s
 SELECT * FROM Win32_ProcessStartTrace                                                   -- extrinsic, kernel-driven
@@ -408,7 +423,7 @@ Register-CimIndicationEvent -ClassName Win32_ProcessStartTrace -Action { $Event.
 
 - **CIM cmdlets**（`Get-CimInstance` 等，PowerShell 3+）默认远程走 **WinRM/WS-Management**（HTTP 5985/HTTPS 5986），防火墙友好，也是 PowerShell 7 唯一支持的。
 - 老的 `Get-WmiObject` 走 DCOM，在 PowerShell 7 中已不存在。
-- **`wmic.exe` 已弃用**：Windows 10 21H1 起标为 deprecated，Windows 11 24H2 起默认变为可选功能（FoD）并计划后续移除（具体时间表以微软公告为准）。脚本请迁移到 CIM cmdlets。
+- **`wmic.exe` 已弃用**：Windows 10 21H1 起标为 deprecated，之后在 Windows 11 中改为可选功能（FoD）且新装系统默认不启用，微软已宣布在后续版本（25H2 起）移除（具体时间表以微软公告为准）。脚本请迁移到 CIM cmdlets。
 - 浏览工具：WMI Explorer（第三方）、`wbemtest.exe`（系统自带，丑但可用）、`winmgmt /verifyrepository`、`winmgmt /salvagerepository`。
 
 ### 与 Linux 的对照

@@ -40,12 +40,12 @@ Linux 的同步原语几乎都建在 futex 之上，IPC 则统一成"fd + poll"�
 
 - `InitializeCriticalSectionAndSpinCount` / `EnterCriticalSection` / `TryEnterCriticalSection` / `LeaveCriticalSection` / `DeleteCriticalSection`。
 - **递归**（同线程可重复进入，需配对离开）；可配自旋次数（多核上竞争时先自旋）。
-- 结构较大（40 字节），需要显式初始化/销毁；竞争时才分配内核等待对象（现代实现基于 keyed event，不会因内存不足在 `Enter` 时失败）。
+- 结构较大（x64 上 40 字节），需要显式初始化/销毁；竞争时才分配内核等待对象（现代实现基于 keyed event，不会因内存不足在 `Enter` 时失败）。
 - 调试：WinDbg `!locks`、`!cs`；Application Verifier 能检测未释放/重复删除。
 
 ### SRWLOCK + CONDITION_VARIABLE（首选）
 
-`SRWLOCK` 只有一个指针大小，`SRWLOCK_INIT` 静态初始化、无需销毁；共享/独占两种模式；**不可递归**（递归获取 = 死锁）、不可升级、不记录所有者（不能用来检测"谁持有"）。性能和大小都接近 futex 实现的 `pthread_mutex`。
+`SRWLOCK` 只有一个指针大小，`SRWLOCK_INIT` 静态初始化、无需销毁；共享/独占两种模式；**不可递归**（递归获取 = 死锁）、不可升级、不记录所有者（不能用来检测"谁持有"）。非竞争路径性能接近 futex 实现的 `pthread_mutex`，体积更小（`pthread_mutex_t` 在 x86-64 glibc 上是 40 字节）。
 
 `CONDITION_VARIABLE` 同样一个指针，`CONDITION_VARIABLE_INIT`；`SleepConditionVariableSRW`/`SleepConditionVariableCS` 原子地释放锁并睡眠；存在虚假唤醒，必须循环检查条件。
 
@@ -129,8 +129,8 @@ WakeByAddressSingle((PVOID)&g_state);   // or WakeByAddressAll
 
 与 futex 的差别：
 
-- 只在**同一进程**内有效（内核按虚拟地址哈希，不像 futex 可以按共享页的物理身份匹配）。跨进程只能用内核对象。
-- 比较宽度可以是 1/2/4/8 字节；futex 只有 32 位（Linux 6.7+ 的 `futex2` 才有变长）。
+- 只在**同一进程**内有效（等待表由 ntdll 在用户态按虚拟地址哈希维护，睡眠/唤醒借助 `NtWaitForAlertByThreadId` 一类的内核原语；不像 futex 可以按共享页的物理身份匹配）。跨进程只能用内核对象。
+- 比较宽度可以是 1/2/4/8 字节；经典 futex 只有 32 位（Linux 6.7 起新的 `futex_wait`/`futex_wake` 系统调用在接口上引入了大小标志，实际支持的宽度以内核文档为准）。
 - 可能虚假返回，调用者要重新检查。没有 `FUTEX_REQUEUE`、PI futex 等高级操作。
 - 用它可以自己实现任意紧凑的锁；`SRWLOCK`/`CONDITION_VARIABLE` 内部的等待机制与之同源（keyed event / alert-by-thread-id，具体实现随版本变化，不作保证）。
 
@@ -201,7 +201,7 @@ case WAIT_OBJECT_0 + 2: /* tick */ break;
 
 - `bWaitAll = TRUE` 是**原子**的：只有所有对象同时 signaled 才一起获取（例如同时拿两个 mutex 不会死锁）——`poll` 没有这种语义。
 - `bWaitAll = FALSE` 时多个就绪只返回**最小下标**，高下标对象可能饿死；需要公平时轮换数组顺序。
-- 上限 `MAXIMUM_WAIT_OBJECTS = 64`（内核为每线程预留的等待块数量决定）。突破方式：
+- 上限 `MAXIMUM_WAIT_OBJECTS = 64`（API 层定义的上限；线程自带的内建等待块只有 4 个，等更多对象时内核另行分配等待块数组）。突破方式：
   - 多个线程各等 64 个（老办法）；
   - 线程池等待：`CreateThreadpoolWait` + `SetThreadpoolWait`（或旧的 `RegisterWaitForSingleObject`）。Win8 起线程池内部用"wait completion packet"把对象 signaled 转成 IOCP 包（`NtCreateWaitCompletionPacket`/`NtAssociateWaitCompletionPacket`，未文档化），不再需要每 64 个对象一个等待线程；
   - 对 I/O 根本不该用"等句柄"，而应该用 IOCP，见 [I/O 模型](06-io.md)。
@@ -304,6 +304,23 @@ int wmain(void) {
 }
 ```
 
+```mermaid
+sequenceDiagram
+    participant S as 服务器
+    participant N as NPFS
+    participant C as 客户端
+    S->>N: CreateNamedPipe 创建一个实例
+    S->>N: ConnectNamedPipe 等待连接
+    C->>N: CreateFile 打开管道名
+    N-->>S: 连接建立，ConnectNamedPipe 返回
+    S->>S: 交给工作线程，再 CreateNamedPipe 下一个实例
+    C->>N: WriteFile 请求消息
+    N-->>S: ReadFile 得到完整消息
+    S->>N: WriteFile 应答
+    N-->>C: ReadFile 得到应答
+    S->>N: DisconnectNamedPipe 后 CloseHandle
+```
+
 客户端：`CreateFileW(PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL)`，失败且 `ERROR_PIPE_BUSY` 时 `WaitNamedPipeW` 后重试；然后 `SetNamedPipeHandleState(PIPE_READMODE_MESSAGE)`。一次往返可用 `TransactNamedPipe` 或 `CallNamedPipeW`。生产代码用 `FILE_FLAG_OVERLAPPED` + IOCP 而非一线程一客户端。
 
 观察：PowerShell `Get-ChildItem \\.\pipe\` 列出所有管道（≈ `ss -xl`）；Sysinternals `pipelist`；Process Explorer 句柄视图中 `\Device\NamedPipe\...`。
@@ -342,6 +359,24 @@ Windows 内部最重要的本地 IPC，≈ Unix socket + binder 的混合体：
 - 支持同步请求/应答、异步、通过 IOCP 接收；端口关闭时对端收到通知。
 - API（`NtAlpcCreatePort`、`NtAlpcSendWaitReceivePort` 等）**未文档化**；应用程序通过 **RPC 的 `ncalrpc` 传输**或 COM 间接使用它。使用方包括 csrss、LSASS、SCM、各种服务、Windows Defender 等。
 - 与 Linux 对比：D-Bus 是用户态总线守护进程 + Unix socket；binder 是内核驱动 + 对象引用 + 线程池——ALPC 位于"内核内的点对点消息端口"这一层，上面的 RPC/COM 才提供接口描述（IDL）、对象引用、序列化，约等于 binder 的 AIDL 层。见 [COM、RPC 与 WMI](11-com-rpc-wmi.md)。
+```mermaid
+sequenceDiagram
+    participant C as 客户端进程
+    participant K as 内核 ALPC
+    participant S as 服务器进程
+    S->>K: NtAlpcCreatePort 创建命名连接端口
+    S->>K: NtAlpcSendWaitReceivePort 等待消息
+    C->>K: NtAlpcConnectPort 连接
+    K->>S: 连接请求，附带客户端身份
+    S->>K: NtAlpcAcceptConnectPort 接受
+    K-->>C: 客户端通信端口
+    K-->>S: 服务器通信端口
+    C->>K: 发送请求并等待应答，小消息拷贝或大消息走 section 视图
+    K->>S: 投递消息，可附带句柄和安全上下文
+    S->>K: 回复
+    K-->>C: 应答
+```
+
 - 观察：WinDbg 内核 `!alpc /p <port>`、`!alpc /lpp <process>`；WinObj 看 `\RPC Control`；ETW `Microsoft-Windows-Kernel-ALPC`（`ALPC` kernel flag）。
 
 ### 窗口消息与 WM_COPYDATA
@@ -371,7 +406,7 @@ Winsock 支持 `AF_UNIX` + `SOCK_STREAM`（头文件 `afunix.h`，`struct sockad
 
 - **MS-RPC**：IDL 描述接口，MIDL 生成 stub，传输可选 `ncalrpc`（本地，走 ALPC）、`ncacn_np`（命名管道）、`ncacn_ip_tcp`。Windows 服务对外几乎都是 RPC 接口。详见 [11-com-rpc-wmi.md](11-com-rpc-wmi.md)。
 - **COM 进程外服务器**：建立在 RPC 之上（DCOM/ORPC）。
-- **原子表（Atom table）**：系统维护的"字符串 ↔ 16 位整数"表。全局原子表（`GlobalAddAtom`，属于窗口站）可在进程间共享短字符串；本地原子表（`AddAtom`）在进程内。`RegisterWindowMessage`、`RegisterClipboardFormat`、窗口类名都用原子实现。数量有限（约 16K 个字符串原子，0xC000–0xFFFF），泄漏会耗尽导致 `RegisterClassEx` 等失败。Job UI 限制可隔离全局原子。
+- **原子表（Atom table）**：系统维护的"字符串 ↔ 16 位整数"表。全局原子表（`GlobalAddAtom`，属于窗口站）可在进程间共享短字符串；本地原子表（`AddAtom`）在进程内。`RegisterWindowMessage`、`RegisterClipboardFormat`、窗口类名也用原子实现，但用的是 win32k 的会话级 user atom table，与全局原子表不是同一张。字符串原子数量有限（0xC000–0xFFFF，约 16K 个），泄漏会耗尽导致 `RegisterClassEx` 等失败。Job UI 限制可隔离全局原子。
 - **DDE**：远古遗留，不要用。
 - **TCP loopback / 文件锁 / 注册表**：也常被拿来做 IPC，注册表变更通知 `RegNotifyChangeKeyValue` 有时被用作"配置推送"。
 

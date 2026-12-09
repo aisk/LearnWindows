@@ -26,6 +26,35 @@
 | 12 | [虚拟化与容器](12-virtualization-containers.md) | Hyper-V、VBS、Windows 容器、WSL1/WSL2 |
 | 13 | [工具与调试](13-tools-debugging.md) | strace/gdb/perf 的对应物、WinDbg、PE、编程上手须知 |
 
+## 全景图
+
+括号里是对应章节：
+
+```mermaid
+flowchart TB
+    subgraph UM["用户态"]
+        App["应用 / 服务 / COM 组件<br/>03 进程线程 · 11 COM RPC WMI"]
+        Win32["Win32 API: kernel32 / kernelbase / ws2_32 ...<br/>04 同步 IPC · 08 网络"]
+        Ntdll["ntdll.dll: Native API、加载器、堆、线程池<br/>01 架构"]
+    end
+    subgraph KM["内核态 ntoskrnl"]
+        Ob["Object Manager、句柄、注册表<br/>02"]
+        Mm["内存管理器<br/>05"]
+        Io["I/O 管理器、驱动栈、Cache Manager、NTFS<br/>06 · 07"]
+        Se["安全引用监视器: Token、ACL<br/>09"]
+        Ke["Kernel: 调度、IRQL、DPC/APC、ETW<br/>03 · 10"]
+    end
+    Hv["Hyper-V、VBS、容器、WSL<br/>12"]
+    App --> Win32 --> Ntdll -->|"syscall"| Ob
+    Ob --> Mm
+    Ob --> Io
+    Ob --> Se
+    Ob --> Ke
+    KM -.-> Hv
+```
+
+工具与调试贯穿所有层，见 13 章。
+
 ## 推荐阅读顺序
 
 - **最快路径**：01 → 02 → 03 → 06 → 13，读完就能写/调试常见的 Win32 程序。
@@ -35,7 +64,7 @@
 ## 最重要的几条思维转换
 
 1. **一切皆对象，而不是一切皆文件。** 进程、线程、事件、Section、Token 都是内核对象，通过 `HANDLE` 访问；访问权限在打开时就确定，并记录在句柄里。
-2. **稳定 ABI 在 DLL 层，而不在 syscall 层。** syscall 编号每个版本都会变；稳定接口是 `kernel32`/`kernelbase`/`ntdll` 导出的函数。
+2. **稳定 ABI 在 DLL 层，而不在 syscall 层。** syscall 编号每个版本都会变；稳定接口是 `kernel32`/`kernelbase` 等 DLL 导出的文档化 Win32 函数；`ntdll` 的 Native API 实际上很少变，但大多未文档化、不作保证。
 3. **没有 fork，也没有信号。** 用 `CreateProcess` 创建进程；异步通知靠 APC、事件和控制台控制处理器；同步异常靠 SEH。
 4. **I/O 天生是异步的（proactor）。** 内核里一切 I/O 都是 IRP；推荐的高性能模型是“提交 → 完成通知”（IOCP），不是“就绪 → 再读”（epoll）。
 5. **没有 overcommit。** `commit` 就是承诺，内存不够时分配直接失败，不会有 OOM killer 事后收拾。

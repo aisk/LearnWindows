@@ -13,7 +13,7 @@ Windows 内存管理器（Mm）和 Linux mm 解决同样的问题，但核心记
 
 要点：
 
-- 每个进程有 PEB（进程环境块，≈ 用户态可见的进程描述），每个线程有 TEB（`gs:[0]` 指向，≈ TLS 块 + `fs`/`gs` base）。
+- 每个进程有 PEB（进程环境块，≈ 用户态可见的进程描述），每个线程有 TEB（x64 上 `gs` 段基址指向它，`gs:[0x30]` 是 TEB 自指针；≈ TLS 块 + `fs`/`gs` base）。
 - 32 位程序跑在 WOW64 下：带 `/LARGEADDRESSAWARE` 链接标志可用满 4 GB，否则 2 GB。
 - **分配粒度 64 KB，页大小 4 KB**。`VirtualAlloc` 保留的起始地址按 64 KB 对齐，`MapViewOfFile` 的文件偏移必须是 64 KB 的倍数——Linux `mmap` 只要求页对齐，移植时常踩坑。用 `GetSystemInfo` 的 `dwAllocationGranularity` / `dwPageSize` 查询。
 - 内核与用户态的 KVA Shadow（≈ KPTI）在 Meltdown 后引入，见 [系统机制](10-system-mechanisms.md)。
@@ -33,6 +33,16 @@ VirtualAlloc(base, 64 * 1024, MEM_COMMIT, PAGE_READWRITE);
 // Decommit (keep reservation) / release (drop everything; size must be 0).
 VirtualFree(base, 64 * 1024, MEM_DECOMMIT);
 VirtualFree(base, 0, MEM_RELEASE);
+```
+
+```mermaid
+stateDiagram-v2
+    Free --> Reserved: VirtualAlloc MEM_RESERVE
+    Reserved --> Committed: VirtualAlloc MEM_COMMIT
+    Free --> Committed: MEM_RESERVE 加 MEM_COMMIT
+    Committed --> Reserved: VirtualFree MEM_DECOMMIT
+    Reserved --> Free: VirtualFree MEM_RELEASE
+    Committed --> Free: VirtualFree MEM_RELEASE
 ```
 
 - **Reserved**：只占虚拟地址区间（建一个 VAD），访问即 access violation。≈ `mmap(PROT_NONE, MAP_NORESERVE)`。
@@ -128,6 +138,24 @@ VirtualFree(base, 0, MEM_RELEASE);
 
 关键差异：**Windows 没有统一的 "page cache" 结构**。文件数据的缓存 = 系统缓存工作集中的页（cache manager 映射的视图）+ standby 列表中的页。"可用内存"（Available）= zeroed + free + standby，≈ Linux 的 `MemAvailable`。所以 standby 很大、"可用"很高、"空闲"接近 0 是正常的。
 
+页在各列表之间的主要流转（简化）：
+
+```mermaid
+stateDiagram-v2
+    Zeroed --> Active: demand-zero 缺页
+    Free --> Zeroed: zero page thread 清零
+    Free --> Active: 将被整页覆盖的分配，如读盘
+    Active --> Standby: 裁剪干净页
+    Active --> Modified: 裁剪脏页
+    Modified --> Standby: modified / mapped page writer 写回
+    Standby --> Active: soft fault 挂回工作集
+    Modified --> Active: soft fault 挂回工作集
+    Standby --> Free: 所属进程释放该页
+    Active --> Free: 进程释放私有页
+```
+
+（Active = 在某个工作集里、PTE 有效；standby 页被挪作他用时也是直接转为新主人的 Active。Modified no-write、Bad 等列表从略。）
+
 - **Modified page writer** 线程把 modified 列表的页写到 pagefile（匿名页）；**mapped page writer** 写回映射文件的脏页。写完转入 standby。≈ Linux 的 writeback（flusher 线程）+ kswapd 换出。
 - 页的内存优先级 0–7（默认 5）决定其在 standby 中的去留：低优先级先被复用。`SetProcessInformation(ProcessMemoryPriority)` / `SetThreadInformation(ThreadMemoryPriority)` 设置（`MEMORY_PRIORITY_VERY_LOW`…`MEMORY_PRIORITY_NORMAL`）；后台模式 `PROCESS_MODE_BACKGROUND_BEGIN` 会同时降低 CPU、I/O 和内存优先级。Linux 无直接对应（最接近的是 cgroup `memory.low` 之类的保护）。
 - 观察：Sysinternals **RAMMap**（按列表、按用途、按文件看物理内存，≈ `/proc/meminfo` + `/proc/kpageflags` 的图形版），WinDbg `!memusage`、`!pfn`、`!vm`。
@@ -198,7 +226,7 @@ Section 的共享通过 **prototype PTE** 实现：多个进程的 PTE 指向 se
 - **Large pages**：x64 上 2 MB（部分系统支持 1 GB）。`VirtualAlloc(..., MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE)`，大小须为 `GetLargePageMinimum()` 的倍数。
   - 需要 **`SeLockMemoryPrivilege`**（"锁定内存页"用户权限）并在令牌中启用；大页**不可换出**，且需要连续物理内存，开机久了可能分配失败。
   - Linux 对照：hugetlbfs / `MAP_HUGETLB`（需预留）；Windows **没有 THP**（透明大页）等价物，大页必须显式申请。
-  - 1 GB 页：`VirtualAlloc2` + `MEM_EXTENDED_PARAMETER`（`MEM_EXTENDED_PARAMETER_NONPAGED_HUGE`），Win10 1703+。细节以 SDK 文档为准。
+  - 1 GB 页：`VirtualAlloc2` + `MEM_EXTENDED_PARAMETER`（`MEM_EXTENDED_PARAMETER_NONPAGED_HUGE`），`VirtualAlloc2` 本身要求 Win10 1803+。细节以 SDK 文档为准。
 - **AWE（Address Windowing Extensions）**：`AllocateUserPhysicalPages` + `MapUserPhysicalPages`，应用直接管理物理页并在保留窗口中切换映射。源自 32 位时代访问 >4 GB 内存，64 位上主要用于 SQL Server 一类需要锁住大量内存的程序。同样需要 `SeLockMemoryPrivilege`。
 
 ## 堆：NT heap / LFH / segment heap vs malloc
@@ -224,7 +252,7 @@ Section 的共享通过 **prototype PTE** 实现：多个进程的 PTE 指向 se
 ## 线程栈与 guard page
 
 - 栈大小来自 PE 头（`SizeOfStackReserve` 默认 1 MB，`SizeOfStackCommit` 通常一页；链接器 `/STACK:reserve,commit`）或 `CreateThread` 的参数（配 `STACK_SIZE_PARAM_IS_A_RESERVATION` 表示保留大小）。Linux 默认 8 MB 且由 `ulimit -s` / pthread attr 决定。
-- 栈布局：保留整个区域，顶部提交少量页，下方紧邻一个 **`PAGE_GUARD` 页**。栈向下增长触及 guard 页 → 内核在异常分发前处理：提交该页、把 guard 下移一页，线程无感知继续执行。≈ Linux 内核对 `VM_GROWSDOWN` 栈 VMA 的自动扩展，但 Windows 用的是显式 guard page。
+- 栈布局：保留整个区域，顶部提交少量页，下方紧邻一个 **`PAGE_GUARD` 页**。栈向下增长触及 guard 页 → 内存管理器在缺页处理中识别出这是栈的 guard 页：清除其 guard 属性（该页本来就已提交），再把下面一页提交为新的 guard 页，线程无感知继续执行。≈ Linux 内核对 `VM_GROWSDOWN` 栈 VMA 的自动扩展，但 Windows 用的是显式 guard page。
 - 因为 guard 只有一页，局部变量超过一页的函数必须**按页顺序探测**：编译器插入 `__chkstk`（≈ GCC `-fstack-clash-protection` 的 probe）。
 - 栈耗尽 → `STATUS_STACK_OVERFLOW` 异常（是 SEH 异常，可被捕获，但处理器本身可用栈很少）。`SetThreadStackGuarantee` 预留处理溢出所需的栈空间；CRT 的 `_resetstkoflw` 恢复 guard 页。
 - 栈也是 commit：1000 个线程 × 1 MB 保留并不耗 commit，只有实际提交的部分计入。

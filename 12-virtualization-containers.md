@@ -6,20 +6,22 @@ Windows 的虚拟化不只是“跑 VM”：现代 Windows 10/11 默认开启 VB
 
 先给结论：**Hyper-V ≈ Xen**（type-1 微内核式 hypervisor + 特权管理域），**不是 KVM**（宿主内核即 hypervisor）。
 
-```
- ┌──────────── Root partition (host Windows) ─────────────┐ ┌──── Child partition (guest) ────┐
- │ user:  vmms.exe (VM Management Service)                │ │  apps                            │
- │        vmwp.exe ×N (VM Worker Process, one per VM:     │ │                                  │
- │                    device emulation, ≈ QEMU)            │ │                                  │
- │        vmcompute.exe (HCS)                              │ │                                  │
- │ kernel: VID (vid.sys)  WinHvr.sys  vmbusr.sys          │ │ kernel: vmbus.sys / hv_vmbus     │
- │         VSPs: storvsp, vmswitch(netvsp), ...           │ │  VSCs: storvsc, netvsc, ...      │
- └────────────────────────┬───────────────────────────────┘ └────────────┬─────────────────────┘
-                          │  hypercalls / VMBus (shared memory rings + SynIC interrupts)
- ┌────────────────────────▼─────────────────────────────────────────────────▼────────────────────┐
- │ Hypervisor: hvix64.exe (Intel) / hvax64.exe (AMD) / hvaa64.exe (ARM64) — loaded by hvloader   │
- │   at boot, before the NT kernel; owns VMX/SVM root mode, SLAT (EPT/NPT), scheduling of VPs    │
- └───────────────────────────────────────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart TB
+    subgraph Root["Root partition: host Windows"]
+        RU["user: vmms.exe VM Management Service<br/>vmwp.exe ×N, one per VM, device emulation ≈ QEMU<br/>vmcompute.exe HCS"]
+        RK["kernel: vid.sys, WinHvr.sys, vmbusr.sys<br/>VSPs: storvsp, vmswitch/netvsp ..."]
+        RU --> RK
+    end
+    subgraph Child["Child partition: guest"]
+        CU["apps"]
+        CK["kernel: vmbus.sys / hv_vmbus<br/>VSCs: storvsc, netvsc ..."]
+        CU --> CK
+    end
+    RK <-->|"VMBus: shared memory rings + SynIC interrupts"| CK
+    HV["Hypervisor: hvix64.exe Intel / hvax64.exe AMD / hvaa64.exe ARM64<br/>loaded by hvloader at boot, before the NT kernel<br/>owns VMX/SVM root mode, SLAT EPT/NPT, VP scheduling"]
+    RK -->|"hypercalls"| HV
+    CK -->|"hypercalls"| HV
 ```
 
 | 概念 | Hyper-V | Xen | KVM/QEMU |
@@ -102,14 +104,20 @@ void run_guest(void* guestMem, UINT64 memSize) {
 
 Virtualization-Based Security 利用 hypervisor 在**同一个分区内**再切出不同的“虚拟信任级别”（Virtual Trust Level）。每个 VTL 有自己的 SLAT 视图、自己的 VP 寄存器状态和中断状态；高 VTL 可以限制低 VTL 对内存的访问权限（读/写/执行），而低 VTL（包括 ring 0 的 NT 内核！）无法反过来访问高 VTL。
 
-```
-            VTL0 (Normal world)                 VTL1 (Secure world)
- ring 3  │ normal processes                  │ Isolated User Mode (IUM): trustlets
-         │                                    │   LsaIso.exe (Credential Guard), BioIso.exe,
-         │                                    │   vmsp.exe (shielded VM), VBS enclaves ...
- ring 0  │ ntoskrnl.exe + drivers            │ securekernel.exe (Secure Kernel) + skci.dll
- ────────┴────────────────────────────────────┴──────────────────────────────────────
-                                   hypervisor
+```mermaid
+flowchart TB
+    subgraph V0["VTL0: Normal world"]
+        U0["ring 3: normal processes"]
+        K0["ring 0: ntoskrnl.exe + drivers"]
+    end
+    subgraph V1["VTL1: Secure world"]
+        U1["ring 3: Isolated User Mode IUM trustlets<br/>LsaIso.exe Credential Guard, BioIso.exe<br/>vmsp.exe shielded VM, VBS enclaves ..."]
+        K1["ring 0: securekernel.exe + skci.dll"]
+    end
+    K0 -->|"secure call, VTL switch"| K1
+    HV["hypervisor: per-VTL SLAT views"]
+    V0 --> HV
+    V1 --> HV
 ```
 
 - **Secure Kernel**（`securekernel.exe`）：精简内核，不跑驱动，只提供 VTL1 的内存管理、调度协助（实际线程调度还是借 NT 的线程，见 “secure threads”）、为 trustlet 提供少量系统调用。VTL0 通过 “secure call”（经 hypervisor 的 VTL 切换）请求它的服务。
@@ -156,14 +164,17 @@ Linux 容器 = namespaces + cgroups + overlayfs + seccomp；Windows 容器的核
 
 ### 管理栈
 
-```
-docker / containerd / nerdctl / Kubernetes kubelet
-        │  hcsshim (Go library, github.com/microsoft/hcsshim)
-        ▼
- HCS — Host Compute Service (vmcompute.exe)    HNS — Host Networking Service
-        │  creates silos, utility VMs, layers      │ vSwitch, NAT, endpoints, policies
-        ▼                                           ▼
- job/silo kernel support, wcifs, bindflt, VReg   vmswitch, WinNAT, WFP
+```mermaid
+flowchart TB
+    Top["docker / containerd / nerdctl / Kubernetes kubelet"]
+    HCS["HCS: Host Compute Service<br/>vmcompute.exe"]
+    HNS["HNS: Host Networking Service"]
+    KC["job/silo kernel support<br/>wcifs, bindflt, VReg"]
+    KN["vmswitch, WinNAT, WFP"]
+    Top -->|"hcsshim Go library"| HCS
+    Top -->|"hcsshim"| HNS
+    HCS -->|"creates silos, utility VMs, layers"| KC
+    HNS -->|"vSwitch, NAT, endpoints, policies"| KN
 ```
 
 HCS 同时也负责 Hyper-V 轻量 VM（WSL2、Windows Sandbox 的 VM 都是 HCS compute system）。`hcsdiag list`（部分 SKU 带）可列出所有 compute system。
@@ -185,7 +196,7 @@ Windows 10 1903+ Pro/Enterprise 的“一次性桌面”：基于 Hyper-V 的轻
 - 文件系统：**VolFs**（`/` 根文件系统，放在 NTFS 上，Linux 权限/inode 元数据存在扩展属性里）、**DrvFs**（`/mnt/c`，把 Windows 卷以 Linux 语义暴露）。
 - 用户态管理：`LxssManager` 服务、`wsl.exe`、`init`（Pico 进程）。
 - 缺点：syscall 覆盖不全（无法加载内核模块、无 Docker、某些 `ptrace`/cgroups/FUSE 行为缺失），大量小文件元数据操作慢（NTFS + filter 栈开销远高于 ext4 的 dentry cache 路径）。
-- 观察：Process Explorer 中 Pico 进程没有映像路径/模块列表；WinDbg `!process` 会显示 Pico 相关字段。
+- 观察：Process Explorer 中 Pico 进程没有映像路径/模块列表；内核调试器里 `dt nt!_EPROCESS <addr> PicoContext` 可看到 provider 挂的上下文（非 Pico 进程为 NULL）。
 
 ### WSL2：真正的 Linux 内核跑在轻量 VM 中
 
@@ -207,6 +218,24 @@ Windows 10 1903+ Pro/Enterprise 的“一次性桌面”：基于 Hyper-V 的轻
 - Windows `PATH` 默认会追加到 Linux `PATH`（`/etc/wsl.conf` 的 `[interop] appendWindowsPath=false` 可关）。
 
 ### 对比
+
+```mermaid
+flowchart TB
+    subgraph W1["WSL1"]
+        E1["Linux ELF 进程 = Pico 进程"]
+        P1["lxss.sys / lxcore.sys<br/>在 NT 内核里翻译 Linux syscall"]
+        N1["NT 内核：Mm / Ps / Io / NTFS"]
+        E1 -->|"syscall"| P1 --> N1
+    end
+    subgraph W2["WSL2"]
+        E2["Linux ELF 进程"]
+        LK["真 Linux 内核 + ext4.vhdx"]
+        VM["utility VM，由 HCS 管理"]
+        HV2["Hyper-V hypervisor"]
+        E2 -->|"syscall"| LK --> VM --> HV2
+        LK -->|"9P over hvsocket"| Host["宿主 Windows 文件 /mnt/c"]
+    end
+```
 
 | | WSL1 | WSL2 |
 |---|---|---|

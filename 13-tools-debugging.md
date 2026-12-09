@@ -17,7 +17,7 @@
 | `free` / `/proc/meminfo` / `vmstat` | **RAMMap**、Task Manager 性能页、`Get-Counter '\Memory\*'`、`perfmon` | RAMMap 展示 standby/modified list、文件缓存（见 [内存](05-memory.md)） |
 | `iostat` / `iotop` | `resmon` 磁盘页、`perfmon` PhysicalDisk 计数器、WPA Disk I/O | |
 | `perf record/report`, `perf top` | **WPR** 录制 + **WPA** 分析（Windows Performance Toolkit）；`xperf`（旧 CLI） | ETW 是 perf + ftrace + tracepoints 的统一体（见 [系统机制](10-system-mechanisms.md)） |
-| `ftrace` / `bpftrace` / eBPF | ETW + TraceLogging；**eBPF for Windows**（实验性，微软开源项目）；DTrace for Windows（`dtrace.exe`，Win10 2004+ 可选，需启用） | |
+| `ftrace` / `bpftrace` / eBPF | ETW + TraceLogging；**eBPF for Windows**（实验性，微软开源项目）；DTrace for Windows（`dtrace.exe`，Win10 1903 引入、当前版本要求 2004+（以官方文档为准），需单独安装并 `bcdedit /set dtrace on`） | |
 | `gdb` | **WinDbg**（新版即原 “WinDbg Preview”）、`cdb`（控制台）、`ntsd`、Visual Studio 调试器、`lldb`/`gdb`（MinGW 程序） | |
 | `kgdb` / `kdump` / `crash` | 内核调试 **KDNET**（网络）/ 串口 / USB / 1394；**local kd**（`windbg -kl`，只读本机内核）；**LiveKd**（Sysinternals，基于快照的本机内核调试） | 崩溃转储：`MEMORY.DMP` + `!analyze -v` |
 | `dmesg` / `journalctl` | **Event Viewer**（`eventvwr`）、`Get-WinEvent`、`wevtutil`；**DebugView**（捕获 `OutputDebugString`/`DbgPrint`） | 驱动 `DbgPrint` 需开启 Debug Print Filter |
@@ -72,6 +72,18 @@ dumpbin /pdbpath foo.exe        :: where its PDB is expected
 - **PDB** 有两种：完整（private）PDB 含局部变量、类型、行号；微软公开的是 **public symbols**（函数名/全局变量 + 部分类型，如 `nt!_EPROCESS` 的类型信息对 ntoskrnl 是公开的）。
 - 调试器用 PE 中的 **GUID + age** 精确匹配 PDB（不是按文件名/时间），类似 ELF 的 build-id + debuginfod。
 - **Symbol server** ≈ **debuginfod**。微软公共服务器：`https://msdl.microsoft.com/download/symbols`。
+
+```mermaid
+flowchart LR
+    PE["foo.exe / ntdll.dll<br/>Debug Directory: CodeView<br/>PDB 名 + GUID + age"]
+    Dbg["调试器 / dbghelp"]
+    Cache["本地缓存 C:\Symbols<br/>foo.pdb\GUIDage\foo.pdb"]
+    Srv["symbol server<br/>msdl.microsoft.com 或自建 symstore"]
+    PE --> Dbg
+    Dbg -->|"1. 按 GUID+age 查缓存"| Cache
+    Dbg -->|"2. 缓存未命中则下载"| Srv
+    Srv -->|"写入缓存"| Cache
+```
 - 环境变量（WinDbg、VS、ProcMon、Process Explorer、WPA 都识别）：
 
 ```
@@ -122,7 +134,7 @@ set _NT_SYMBOL_PATH=srv*C:\Symbols*https://msdl.microsoft.com/download/symbols
 |---|---|
 | `!process 0 0` | 列所有进程（EPROCESS 地址、PID、映像名），≈ `ps` |
 | `!process 0 0 notepad.exe` / `!process <addr> 7` | 按名查找 / 显示进程及全部线程栈 |
-| `.process /i /p <eprocess>; g` → `.reload /user` | 切换到某进程上下文（看其用户态） |
+| `.process /i <eprocess>; g` → `.reload /user` | 切换到某进程上下文（看其用户态；`/i` 仅限活动内核调试，转储里用 `.process /p /r <eprocess>`） |
 | `!thread <addr>` | 线程状态、等待对象、栈 |
 | `!handle 0 3 <eprocess>` | 指定进程的句柄 |
 | `!object \BaseNamedObjects` / `!object <addr>` | 对象管理器命名空间 / 对象头（见 [对象与句柄](02-objects-handles-registry.md)） |
