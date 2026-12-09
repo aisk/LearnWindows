@@ -320,7 +320,7 @@ Mandatory Integrity Control (MIC) 是叠加在 DACL 之上的强制访问控制�
 - 策略位：`NO_WRITE_UP`（默认，低 IL 不能写高 IL 对象）、`NO_READ_UP`、`NO_EXECUTE_UP`。进程对象默认带 No-Read-Up，所以 Low 进程不能 `OpenProcess(PROCESS_VM_READ)` 一个 Medium 进程。
 - Token 的 mandatory policy：`TOKEN_MANDATORY_POLICY_NO_WRITE_UP`、`NEW_PROCESS_MIN`（子进程 IL 取父进程 IL 与 exe 文件 label 的较小者）。
 - 设置：`icacls file /setintegritylevel low`。Low IL 进程可写的位置约定为 `%USERPROFILE%\AppData\LocalLow`。
-- 窗口消息也受 IL 约束：**UIPI**（User Interface Privilege Isolation）阻止低 IL 进程向高 IL 窗口发送大多数消息、注入钩子。
+- 窗口消息也受 IL 约束：**UIPI**（User Interface Privilege Isolation）阻止低 IL 进程向高 IL 窗口发送大多数消息、注入钩子（见 [GUI 子系统](15-gui-win32k.md)）。
 
 和 SELinux 比：MIC 只有一个有序维度、规则固定（Biba 模型的简化版），没有类型/域/策略语言；更接近于 "一个非常小的 Biba MLS"。SELinux/AppArmor 的可编程策略在 Windows 上没有直接等价物，最接近的是 AppContainer + capabilities（声明式）和 WDAC（代码执行策略）。
 

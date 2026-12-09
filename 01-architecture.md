@@ -50,7 +50,7 @@ Linux 是一个大的单体内核，子系统之间没有正式分层。Windows 
 - 这些前缀在 `ntoskrnl.exe` 的导出符号里随处可见（`KeWaitForSingleObject`、`ObReferenceObjectByHandle`、`MmMapLockedPagesSpecifyCache`），驱动开发者直接调用它们，相当于 Linux 的 `EXPORT_SYMBOL` 接口。
 - "微内核"只是设计历史上的说法；Windows 从来不是 Mach 那种 IPC 型微内核。
 - 现代 Windows 中 HAL 已经很薄，`ntoskrnl.exe` 与 `hal.dll` 互相导入、紧密耦合；较新的 Windows 10/11 版本中 HAL 的大部分代码已直接并入内核映像，`hal.dll` 基本只剩转发（具体从哪个版本开始以官方资料为准）。
-- 图形（窗口管理、GDI）在内核里：`win32k.sys`。这是 NT 4.0 为了性能从 csrss 挪进内核的，Linux 没有对应物（Linux 的显示服务器 X/Wayland compositor 都在用户态，只有 DRM/KMS 在内核）。
+- 图形（窗口管理、GDI）在内核里：`win32k.sys`。这是 NT 4.0 为了性能从 csrss 挪进内核的，Linux 没有对应物（Linux 的显示服务器 X/Wayland compositor 都在用户态，只有 DRM/KMS 在内核）。详见 [GUI 子系统](15-gui-win32k.md)。
 
 ## API 分层：Win32 API vs Native API vs syscall
 
@@ -62,7 +62,7 @@ Linux 程序员的直觉是：libc 是对 syscall 的薄封装，syscall ABI 稳
 | glibc 的 syscall 包装 (`read`, `mmap`) | `ntdll.dll` 的 `Nt*` 存根 (`NtReadFile`, `NtAllocateVirtualMemory`) | Native API，大多未完整文档化，不保证兼容，但实际上很少变动 |
 | glibc 的高层（stdio、pthread） | `kernel32.dll` / `kernelbase.dll`（`ReadFile`、`VirtualAlloc`、`CreateThread`） | **Win32 API，这才是官方稳定 ABI** |
 | — (X11/Wayland 客户端库) | `user32.dll`、`gdi32.dll` → `win32u.dll` → `win32k.sys` | GUI syscall 走另一张表 |
-| libc（C 运行时） | UCRT (`ucrtbase.dll`) + `vcruntime140.dll` | C 运行时只是 Win32 之上的一层，不是系统接口 |
+| libc（C 运行时） | UCRT (`ucrtbase.dll`) + `vcruntime140.dll` | C 运行时只是 Win32 之上的一层，不是系统接口（部署见 [目录布局、部署与 WOW64](17-layout-deployment-wow64.md)） |
 
 关键结论：**Windows 的稳定 ABI 边界在 DLL 导出函数（以 kernel32/kernelbase 等文档化的 Win32 API 为准；ntdll 导出只是事实上较稳定），而不在 syscall 指令**。Go 在 Linux 上直接发 syscall、不依赖 libc；在 Windows 上 Go 也必须通过 `kernel32.dll` 调用。"不依赖任何 DLL"的静态程序在 Windows 上没有实用价值：ntdll 总会被映射进每个进程，任何系统调用都要经它中转（自己硬编码 syscall 号理论上可行，但换个 build 就坏）。
 
@@ -141,7 +141,7 @@ NT 的原始设计是一个"人格中立"的内核，上面挂多个**环境子�
 | WSL1 | 现存，但新部署主推 WSL2 | **Pico process**：内核驱动 `lxss.sys`/`lxcore.sys` 作为 Pico provider，直接接收 Linux syscall 并在 NT 内核上翻译实现。没有 ntdll、没有 PEB 的最小进程 |
 | WSL2 | 主流 | 不是子系统，而是 Hyper-V 轻量虚拟机里跑的真实 Linux 内核（见 [12 章](12-virtualization-containers.md)） |
 
-每个 PE 映像头有 `Subsystem` 字段（`IMAGE_SUBSYSTEM_WINDOWS_GUI` / `_CUI` / `_NATIVE`）。`NATIVE` 映像只链接 ntdll，例如 `smss.exe`、`autochk.exe`——它们在 Win32 子系统还没起来时运行。可以用 `dumpbin /headers x.exe | findstr subsystem` 查看。GUI 和 CUI 的区别只在于启动时是否自动分配控制台，二者都是 Win32 程序（这与 Linux 不同：Linux 上"是否有终端"跟可执行格式无关）。
+每个 PE 映像头有 `Subsystem` 字段（`IMAGE_SUBSYSTEM_WINDOWS_GUI` / `_CUI` / `_NATIVE`）。`NATIVE` 映像只链接 ntdll，例如 `smss.exe`、`autochk.exe`——它们在 Win32 子系统还没起来时运行。可以用 `dumpbin /headers x.exe | findstr subsystem` 查看。GUI 和 CUI 的区别只在于启动时是否自动分配控制台，二者都是 Win32 程序（这与 Linux 不同：Linux 上"是否有终端"跟可执行格式无关）。控制台的分配与附着见 [控制台与终端](14-console-terminal.md)。
 
 ### csrss.exe：子系统进程
 
@@ -315,7 +315,7 @@ flowchart TB
 | softirq / tasklet | DPC | [10 章](10-system-mechanisms.md) |
 | 中断优先级/关抢占 | IRQL | [10 章](10-system-mechanisms.md) |
 | signal | 无直接对应：APC、控制台 Ctrl 事件、窗口消息、`TerminateProcess` | [03 章](03-process-thread.md) |
-| tty / pty | Console (conhost) / ConPTY | |
+| tty / pty | Console (conhost) / ConPTY | 见 [14](14-console-terminal.md) |
 | X/Wayland compositor | win32k.sys + dwm.exe | 窗口管理在内核 |
 | strace | ETW、Process Monitor、WinDbg | [13 章](13-tools-debugging.md) |
 | perf / ftrace | ETW + WPR/WPA | [13 章](13-tools-debugging.md) |

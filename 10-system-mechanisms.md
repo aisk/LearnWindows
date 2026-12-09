@@ -190,7 +190,7 @@ x86 vs x64：x86 32 位 SEH 是**栈上链表**（`FS:[0]` 链，运行时开销
 | `SIGFPE` | `EXCEPTION_INT_DIVIDE_BY_ZERO` 等 | 同上 |
 | `SIGILL`/`SIGTRAP` | `EXCEPTION_ILLEGAL_INSTRUCTION`/`EXCEPTION_BREAKPOINT` | — |
 | `SIGABRT` (`abort()`) | CRT `abort()` → `__fastfail` / `raise(SIGABRT)` 仿真 | `__fastfail`（`int 0x29`）直接终止，不走任何 handler |
-| `SIGINT` | `SetConsoleCtrlHandler`（`CTRL_C_EVENT`） | handler 在**新线程**中执行，不打断原线程 |
+| `SIGINT` | `SetConsoleCtrlHandler`（`CTRL_C_EVENT`） | handler 在**新线程**中执行，不打断原线程（传播规则见 [14](14-console-terminal.md)） |
 | `SIGTERM` | 无真正对应：控制台 `CTRL_CLOSE_EVENT`、GUI `WM_CLOSE`/`WM_ENDSESSION`、服务 `SERVICE_CONTROL_STOP` | 外部 "礼貌终止" 机制按程序类型而不同 |
 | `SIGKILL` | `TerminateProcess` | 不可捕获，相同 |
 | `SIGCHLD` | 等待子进程 handle | 进程 handle 可直接 wait |
@@ -237,7 +237,7 @@ Service Control Manager（`services.exe`）由 wininit 启动，读取 `HKLM\SYS
 
 **svchost 分组**：许多系统服务是 DLL，被打包进共享的 `svchost.exe -k <group>` 进程以节省内存。Windows 10 1703 起，内存 ≥ 3.5 GB（`SvcHostSplitThresholdInKB`）的机器上默认每个服务一个 svchost 进程（命令行有 `-s <Service>`），便于隔离与诊断。`tasklist /svc` 可以查看 PID ↔ 服务映射。
 
-**Session 0 隔离**（Vista 起）：服务运行在 session 0，交互用户在 session 1+，服务不能直接显示 UI。
+**Session 0 隔离**（Vista 起）：服务运行在 session 0，交互用户在 session 1+，服务不能直接显示 UI（服务里的隐藏窗口与通知见 [GUI 子系统](15-gui-win32k.md)）。
 
 最小服务骨架：
 
@@ -443,6 +443,8 @@ flowchart TB
 - 启动诊断：`bcdedit /set bootlog yes`（`ntbtlog.txt`）、WPR 的 boot trace（`wpr -start GeneralProfile -onoffscenario boot`）、Event Log `Microsoft-Windows-Diagnostics-Performance/Operational`（≈ `systemd-analyze`）。
 
 ## Windows Update 与组件服务（简述）
+
+应用级安装（MSI/MSIX/winget）见 [目录布局、部署与 WOW64](17-layout-deployment-wow64.md)。
 
 - **CBS**（Component Based Servicing）+ `TrustedInstaller.exe`（Windows Modules Installer 服务）负责安装/卸载系统组件与更新 ≈ dpkg/rpm 的事务层。
 - **WinSxS**（`C:\Windows\WinSxS`）：组件存储，保存所有系统组件的各版本；`System32` 中的文件大多是到 WinSxS 的**硬链接**，所以 Explorer 显示的 WinSxS 大小严重高估。清理：`DISM /Online /Cleanup-Image /StartComponentCleanup`；分析：`DISM /Online /Cleanup-Image /AnalyzeComponentStore`。

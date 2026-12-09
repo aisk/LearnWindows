@@ -229,7 +229,7 @@ PowerShell 管道传的是 **.NET 对象**而非文本，所以 `grep/awk/cut` �
 | `uptime` | `(Get-CimInstance Win32_OperatingSystem).LastBootUpTime` |
 | `sha256sum` | `Get-FileHash -Algorithm SHA256` |
 | `tar` / `zip` | Windows 自带 `tar.exe`（bsdtar）；`Compress-Archive` / `Expand-Archive` |
-| `apt install` | `winget install`（另有 Chocolatey、Scoop） |
+| `apt install` | `winget install`（另有 Chocolatey、Scoop；见 [目录布局、部署与 WOW64](17-layout-deployment-wow64.md)） |
 | `xargs` / for 循环 | `ForEach-Object`（`%`），PS 7: `ForEach-Object -Parallel` |
 | `jq` | `ConvertFrom-Json` / `ConvertTo-Json` |
 
@@ -278,7 +278,7 @@ cl /nologo /W4 /O2 /Zi /utf-8 hello.c /link /DEBUG user32.lib
 </application>
 ```
 
-  则该进程的 ACP 变为 65001，`A` 版 API 与 CRT 的 `fopen` 等接受 UTF-8，大大简化 POSIX 代码移植（`mt.exe -manifest app.manifest -outputresource:app.exe;#1` 嵌入，或 CMake 直接把 `.manifest` 加入源文件列表）。控制台输出还需 `SetConsoleOutputCP(CP_UTF8)`。系统级的 “Beta: 使用 Unicode UTF-8 提供全球语言支持” 开关会改变全部进程的 ACP，可能破坏老程序，不建议依赖。
+  则该进程的 ACP 变为 65001，`A` 版 API 与 CRT 的 `fopen` 等接受 UTF-8，大大简化 POSIX 代码移植（`mt.exe -manifest app.manifest -outputresource:app.exe;#1` 嵌入，或 CMake 直接把 `.manifest` 加入源文件列表）。控制台输出还需 `SetConsoleOutputCP(CP_UTF8)`（代码页细节见 [控制台与终端](14-console-terminal.md)）。系统级的 “Beta: 使用 Unicode UTF-8 提供全球语言支持” 开关会改变全部进程的 ACP，可能破坏老程序，不建议依赖。
 - 路径：`MAX_PATH`=260 的限制可通过 `\\?\` 前缀或 manifest `longPathAware` + 注册表 `LongPathsEnabled=1` 解除；路径大小写不敏感但保留大小写（NTFS 可按目录开启大小写敏感，见 [文件系统](07-filesystem-cache.md)）。
 
 ### 其它入门坑

@@ -189,7 +189,7 @@ COM 用 **apartment** 描述“对象期望被哪些线程调用”。线程必�
 
 | Apartment | 进入方式 | 语义 | 要求 |
 |---|---|---|---|
-| STA（单线程套间） | `COINIT_APARTMENTTHREADED`（`OleInitialize` 也会） | 对象只在创建它的那个线程上执行；别的线程调用会被编组成**窗口消息**投递到该线程 | 该线程**必须泵消息**（`GetMessage/DispatchMessage` 或 `CoWaitForMultipleHandles`），否则跨套间调用死锁 |
+| STA（单线程套间） | `COINIT_APARTMENTTHREADED`（`OleInitialize` 也会） | 对象只在创建它的那个线程上执行；别的线程调用会被编组成**窗口消息**投递到该线程 | 该线程**必须泵消息**（`GetMessage/DispatchMessage` 或 `CoWaitForMultipleHandles`），否则跨套间调用死锁（消息循环与重入见 [15](15-gui-win32k.md)） |
 | MTA（多线程套间） | `COINIT_MULTITHREADED` | 进程内只有一个 MTA，任何 MTA 线程可直接调用，对象自己负责加锁 | 无消息泵要求 |
 | NA（中立套间） | 不能“进入”，对象通过 `ThreadingModel=Neutral` 声明 | 调用在调用者线程执行，但只做轻量切换 | — |
 | Main STA | 进程里第一个 STA 线程 | `ThreadingModel` 缺省（legacy）的对象都塞进这里 | — |

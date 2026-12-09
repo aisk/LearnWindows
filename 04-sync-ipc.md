@@ -205,7 +205,7 @@ case WAIT_OBJECT_0 + 2: /* tick */ break;
   - 多个线程各等 64 个（老办法）；
   - 线程池等待：`CreateThreadpoolWait` + `SetThreadpoolWait`（或旧的 `RegisterWaitForSingleObject`）。Win8 起线程池内部用"wait completion packet"把对象 signaled 转成 IOCP 包（`NtCreateWaitCompletionPacket`/`NtAssociateWaitCompletionPacket`，未文档化），不再需要每 64 个对象一个等待线程；
   - 对 I/O 根本不该用"等句柄"，而应该用 IOCP，见 [I/O 模型](06-io.md)。
-- GUI 线程必须同时处理窗口消息：`MsgWaitForMultipleObjectsEx(n, hs, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE | MWMO_ALERTABLE)`，返回 `WAIT_OBJECT_0 + n` 表示消息队列有消息。不要在 GUI/STA 线程里裸调 `WaitForSingleObject(INFINITE)`，会让窗口无响应或让 COM 调用死锁。
+- GUI 线程必须同时处理窗口消息：`MsgWaitForMultipleObjectsEx(n, hs, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE | MWMO_ALERTABLE)`，返回 `WAIT_OBJECT_0 + n` 表示消息队列有消息。不要在 GUI/STA 线程里裸调 `WaitForSingleObject(INFINITE)`，会让窗口无响应或让 COM 调用死锁。完整示例见 [GUI 子系统](15-gui-win32k.md)。
 - `SignalObjectAndWait(hToSignal, hToWait, ...)`：原子地释放一个、等待另一个（类似 CV 的语义，用内核对象实现）。
 
 ### 等待的内部实现（简）

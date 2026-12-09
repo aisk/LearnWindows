@@ -241,6 +241,8 @@ Linux 没有"在任意文件系统上叠加一层可拦截的驱动"这种通用
 - **Storage Spaces Direct（S2D）**：多台服务器的本地盘组成集群共享存储（≈ Ceph 的超融合用法），通常搭配 ReFS 和 CSV。
 - **VSS（卷影复制）** ≈ LVM/btrfs 快照，由 writer 协调应用，在快照前把数据刷到一致状态。`vssadmin list shadows`。
 
+卷以下的分区、磁盘、storport 以及 Storage Spaces、VSS、BitLocker 的细节见 [存储栈](16-storage-stack.md)。
+
 ## 安全与 ACL
 
 NTFS 的每个文件都有安全描述符（owner、DACL、SACL），按 ID 去重后存在 `$Secure` 里，文件记录只保存 ID。权限模型（ACE、继承、`icacls`）和 POSIX mode bits 区别很大，详见 [安全](09-security.md)。

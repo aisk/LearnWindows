@@ -14,7 +14,7 @@ Windows 内存管理器（Mm）和 Linux mm 解决同样的问题，但核心记
 要点：
 
 - 每个进程有 PEB（进程环境块，≈ 用户态可见的进程描述），每个线程有 TEB（x64 上 `gs` 段基址指向它，`gs:[0x30]` 是 TEB 自指针；≈ TLS 块 + `fs`/`gs` base）。
-- 32 位程序跑在 WOW64 下：带 `/LARGEADDRESSAWARE` 链接标志可用满 4 GB，否则 2 GB。
+- 32 位程序跑在 [WOW64](17-layout-deployment-wow64.md) 下：带 `/LARGEADDRESSAWARE` 链接标志可用满 4 GB，否则 2 GB。
 - **分配粒度 64 KB，页大小 4 KB**。`VirtualAlloc` 保留的起始地址按 64 KB 对齐，`MapViewOfFile` 的文件偏移必须是 64 KB 的倍数——Linux `mmap` 只要求页对齐，移植时常踩坑。用 `GetSystemInfo` 的 `dwAllocationGranularity` / `dwPageSize` 查询。
 - 内核与用户态的 KVA Shadow（≈ KPTI）在 Meltdown 后引入，见 [系统机制](10-system-mechanisms.md)。
 

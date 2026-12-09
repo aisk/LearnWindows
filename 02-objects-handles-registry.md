@@ -231,7 +231,7 @@ flowchart LR
 
 | Linux | Windows |
 |---|---|
-| `/dev/sda`、`/dev/null` | `\Device\Harddisk0\DR0`、`\Device\Null`（Win32: `\\.\PhysicalDrive0`、`NUL`） |
+| `/dev/sda`、`/dev/null` | `\Device\Harddisk0\DR0`、`\Device\Null`（Win32: `\\.\PhysicalDrive0`、`NUL`；磁盘栈见 [存储栈](16-storage-stack.md)） |
 | `mount /dev/sda3 /mnt` | 卷挂载由挂载管理器分配盘符 (`\GLOBAL??\X:`) 或 NTFS 挂载点（reparse point） |
 | `/dev/disk/by-uuid/...` | `\GLOBAL??\Volume{GUID}` |
 | `/dev/shm/name` | `\Sessions\N\BaseNamedObjects\name`（section 对象） |
@@ -323,7 +323,7 @@ hive 被系统独占打开，不能直接复制；备份用 `reg save HKLM\SYSTE
 - **持久化**：写操作先写内存 + 日志（`.LOG1/.LOG2`，增量日志，类似 WAL），周期性/关机时 lazy flush 到主文件。崩溃后启动时重放日志。`RegFlushKey` 可强制刷盘（昂贵，一般不要调用）。
 - **事务**：`RegCreateKeyTransacted` / `RegOpenKeyTransacted` + KTM（`CreateTransaction`、`CommitTransaction`）可以把多个注册表修改原子化。注意：同属 KTM 的 TxF（事务 NTFS）已被微软标记为弃用，事务注册表本身仍可用，但用的人不多。
 - **虚拟化**（UAC 引入的兼容机制）：没有 manifest 的 32 位旧程序写 `HKLM\SOFTWARE` 被拒时，会被透明地重定向到 `HKCU\Software\Classes\VirtualStore\MACHINE\SOFTWARE`。类似的还有文件系统虚拟化。
-- **WOW64 重定向**：32 位进程访问 `HKLM\SOFTWARE` 实际看到 `HKLM\SOFTWARE\WOW6432Node`；用 `KEY_WOW64_64KEY` / `KEY_WOW64_32KEY` 显式选择视图（和 `System32`/`SysWOW64` 目录重定向同理）。
+- **WOW64 重定向**：32 位进程访问 `HKLM\SOFTWARE` 实际看到 `HKLM\SOFTWARE\WOW6432Node`；用 `KEY_WOW64_64KEY` / `KEY_WOW64_32KEY` 显式选择视图（和 `System32`/`SysWOW64` 目录重定向同理，详见 [目录布局、部署与 WOW64](17-layout-deployment-wow64.md)）。
 - **容器**：Windows 容器/MSIX 应用使用注册表差分 hive（differencing hive）做分层，类似 overlayfs（见 [12 章](12-virtualization-containers.md)）。
 
 ### 编程

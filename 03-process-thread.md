@@ -98,7 +98,7 @@ ETW 的 `Microsoft-Windows-Kernel-Process` provider、Process Monitor 的 Proces
 ## 环境变量与当前目录
 
 - 环境块是 `PEB` 里一段 `NAME=VALUE\0...\0\0` 的 UTF-16 内存，`GetEnvironmentVariableW`/`SetEnvironmentVariableW` 操作它。变量名**大小写不敏感**（`Path` 与 `PATH` 是同一个）。CRT 启动时把环境复制了一份给 `getenv` 用：`_putenv` 会同时更新两边，但直接 `SetEnvironmentVariableW` 改的值 `getenv` 看不到——混用是坑。
-- 系统/用户级默认环境存于注册表（`HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`、`HKCU\Environment`），Explorer 在收到 `WM_SETTINGCHANGE` 时刷新；已运行的进程不受影响。
+- 系统/用户级默认环境存于注册表（`HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`、`HKCU\Environment`），Explorer 在收到 `WM_SETTINGCHANGE` 时刷新；已运行的进程不受影响（见 [目录布局、部署与 WOW64](17-layout-deployment-wow64.md)）。
 - **当前目录是进程级**（和 Linux 一样，但没有 `CLONE_FS` 那种按线程分开的选项），多线程里 `SetCurrentDirectory` 会影响所有线程的相对路径解析。
 - **每个盘符各有一个当前目录**：cmd 通过隐藏环境变量 `=C:`、`=D:` 记住它们；`D:foo.txt`（无反斜杠）表示"D 盘当前目录下的 foo.txt"。路径语义细节见 [文件系统](07-filesystem-cache.md)。
 - 打开的当前目录会持有该目录的句柄，导致目录无法删除（Linux 上可以删 cwd）。
@@ -176,7 +176,7 @@ Linux 信号身兼数职：异步通知（`SIGTERM/SIGINT/SIGCHLD`）、同步�
 | `SIGALRM` | 可等待定时器 + APC 回调，或线程池定时器 |
 | `pthread_kill`/`SIGUSR1` 打断某线程 | `QueueUserAPC`（需目标处于可告警等待）、`CancelSynchronousIo` |
 
-Ctrl+C 处理：
+Ctrl+C 处理（控制台进程组与事件传播详见 [控制台与终端](14-console-terminal.md)）：
 
 ```c
 static BOOL WINAPI OnCtrl(DWORD type) {

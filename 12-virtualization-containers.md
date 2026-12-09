@@ -201,7 +201,7 @@ Windows 10 1903+ Pro/Enterprise 的“一次性桌面”：基于 Hyper-V 的轻
 ### WSL2：真正的 Linux 内核跑在轻量 VM 中
 
 - 一个由 HCS 管理的 **utility VM**（可选功能 “Virtual Machine Platform”，即使在 Home 版也可用），运行微软构建的 **真正 Linux 内核**（源码 `microsoft/WSL2-Linux-Kernel`，可在 `.wslconfig` 中用 `kernel=` 替换为自己编译的）。所有发行版共享**同一个 VM 和内核**，各发行版是该 VM 中的独立 namespace/容器。
-- 根文件系统是 **ext4 in VHDX**（`ext4.vhdx`），Linux 内的文件操作就是原生 ext4 速度。
+- 根文件系统是 **ext4 in VHDX**（`ext4.vhdx`），Linux 内的文件操作就是原生 ext4 速度（VHDX 机制见 [存储栈](16-storage-stack.md)）。
 - 文件互访，两个方向都走 **9P（Plan 9 protocol）over Hyper-V socket（AF_HYPERV / vsock）**：
   - Windows → Linux：`\\wsl.localhost\<distro>\`（旧名 `\\wsl$`），Windows 端是一个网络重定向器，VM 内跑 9P 服务器。
   - Linux → Windows：`/mnt/c` 仍叫 **DrvFs**，但在 WSL2 中实际上是 9P 客户端挂载到宿主的 9P 服务器。跨边界 I/O 很慢——经验法则：**代码和构建放在 Linux 侧的 ext4 里**，不要在 `/mnt/c` 下 `git status`/`npm install`。

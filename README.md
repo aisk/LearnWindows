@@ -25,6 +25,10 @@
 | 11 | [COM / RPC / WMI](11-com-rpc-wmi.md) | IUnknown、Apartment、DCOM、WinRT、WMI/WQL |
 | 12 | [虚拟化与容器](12-virtualization-containers.md) | Hyper-V、VBS、Windows 容器、WSL1/WSL2 |
 | 13 | [工具与调试](13-tools-debugging.md) | strace/gdb/perf 的对应物、WinDbg、PE、编程上手须知 |
+| 14 | [控制台与终端](14-console-terminal.md) | conhost、ConPTY ≈ pty、Console API vs termios、Ctrl+C 传播 |
+| 15 | [GUI 子系统：win32k 与消息循环](15-gui-win32k.md) | 窗口属于线程、消息队列、SendMessage/PostMessage、DWM |
+| 16 | [存储栈](16-storage-stack.md) | 卷/分区/磁盘/storport vs block layer、VSS、BitLocker、VHDX |
+| 17 | [目录布局、软件部署与 WOW64](17-layout-deployment-wow64.md) | Windows 版 FHS、MSI/MSIX/winget、32 位兼容层 |
 
 ## 全景图
 
@@ -57,9 +61,10 @@ flowchart TB
 
 ## 推荐阅读顺序
 
-- **最快路径**：01 → 02 → 03 → 06 → 13，读完就能写/调试常见的 Win32 程序。
+- **最快路径**：01 → 02 → 03 → 06 → 13 → 14，读完就能写/调试常见的 Win32 命令行程序。
 - **做服务端 / 高性能 I/O**：01 → 02 → 04 → 06 → 08 → 07。
-- **做安全 / 逆向**：01 → 02 → 03 → 09 → 10 → 13。
+- **做安全 / 逆向**：01 → 02 → 03 → 09 → 10 → 13 → 17。
+- **运维 / 部署**：01 → 17 → 10 → 16 → 07 → 14。
 
 ## 最重要的几条思维转换
 
