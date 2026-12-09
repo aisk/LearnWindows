@@ -1,0 +1,323 @@
+# 01 整体架构
+
+从 Linux 视角快速建立 Windows 的整体心智模型：分层、系统调用路径、子系统、关键进程、会话、启动流程。后续章节都建立在这张"地图"上。
+
+## 用户态 / 内核态：相同的硬件，不同的分层
+
+和 Linux 一样，Windows 只用 x86 的 ring 0 和 ring 3（ARM64 上是 EL1/EL0）。差别在于 ring 0 内部的组织方式：
+
+```
+ 用户态 (ring 3)
+ ┌────────────────────────────────────────────────────────────────────┐
+ │ 应用程序 (.exe)    系统进程(smss/csrss/lsass/services...)  服务进程 │
+ │      │                                                             │
+ │  子系统 DLL: kernel32.dll / kernelbase.dll / user32.dll / gdi32.dll │
+ │      │      advapi32.dll / ws2_32.dll / ...                        │
+ │  ntdll.dll  (Nt*/Zw* 存根、Rtl*、Ldr* 加载器、Heap、Tp* 线程池)     │
+ └──────┼─────────────────────────────────────────────────────────────┘
+        │ syscall
+ ┌──────▼─────────────────────────────────────────────────────────────┐
+ │ 内核态 (ring 0)                                                     │
+ │  ntoskrnl.exe = Executive (Ob/Mm/Ps/Io/Se/Cm/Alpc/Po/Ex ...)        │
+ │               + Kernel   (Ke/Ki: 调度、同步原语、中断/DPC/APC)      │
+ │  win32k.sys (+ win32kbase.sys / win32kfull.sys): 窗口管理器 + GDI    │
+ │  驱动程序 (.sys): 文件系统、网络栈(tcpip.sys)、设备驱动、过滤驱动    │
+ │  hal.dll  (硬件抽象层：中断控制器、计时器、多处理器细节)            │
+ └────────────────────────────────────────────────────────────────────┘
+ (开启 VBS 时，其上还有 Hyper-V 与 VTL1 Secure Kernel，见 12 章)
+```
+
+### ntoskrnl 的两层：Executive 与 Kernel
+
+Linux 是一个大的单体内核，子系统之间没有正式分层。Windows 也是单体内核（所有组件共享同一个地址空间、ring 0，一个驱动崩溃就蓝屏），但在 `ntoskrnl.exe` 内部有一个约定俗成的分层：
+
+| 层 | 函数前缀 | 职责 | Linux 大致对应 |
+|---|---|---|---|
+| Kernel (微内核层) | `Ke` / `Ki` | 线程调度、上下文切换、中断/异常分发、DPC/APC、dispatcher 对象（event、mutex、semaphore 的底层） | `kernel/sched/`、`arch/x86/entry/`、softirq |
+| Executive | `Ob` 对象管理器、`Mm` 内存、`Ps` 进程/线程、`Io` I/O 管理器、`Se` 安全引用监视器、`Cm` 配置管理器(注册表)、`Alpc`、`Po` 电源、`Ex` 执行体支持(pool、push lock、worker) | 策略与资源管理 | `mm/`、`fs/`(VFS)、`kernel/fork.c`、`security/` 等 |
+| HAL | `Hal` | 屏蔽平台差异（APIC、计时器、PCI 配置访问部分） | `arch/*` 下的平台代码 + ACPI 部分 |
+
+注意：
+- 这些前缀在 `ntoskrnl.exe` 的导出符号里随处可见（`KeWaitForSingleObject`、`ObReferenceObjectByHandle`、`MmMapLockedPagesSpecifyCache`），驱动开发者直接调用它们，相当于 Linux 的 `EXPORT_SYMBOL` 接口。
+- "微内核"只是设计历史上的说法；Windows 从来不是 Mach 那种 IPC 型微内核。
+- 现代 Windows 中 HAL 已经很薄，很多功能并入内核（Windows 10 起 `hal.dll` 实际上与内核紧密耦合）。
+- 图形（窗口管理、GDI）在内核里：`win32k.sys`。这是 NT 4.0 为了性能从 csrss 挪进内核的，Linux 没有对应物（Linux 的显示服务器 X/Wayland compositor 都在用户态，只有 DRM/KMS 在内核）。
+
+## API 分层：Win32 API vs Native API vs syscall
+
+Linux 程序员的直觉是：libc 是对 syscall 的薄封装，syscall ABI 稳定，可以直接 `syscall(SYS_xxx, ...)`。Windows 的情况完全不同：
+
+| Linux | Windows | 说明 |
+|---|---|---|
+| syscall 指令 + 稳定的 syscall 号 | `syscall` 指令 + **不稳定**的 syscall 号 | 每个 build 都可能变，只有 ntdll 知道当前编号 |
+| glibc 的 syscall 包装 (`read`, `mmap`) | `ntdll.dll` 的 `Nt*` 存根 (`NtReadFile`, `NtAllocateVirtualMemory`) | Native API，大多未完整文档化，但很稳定 |
+| glibc 的高层（stdio、pthread） | `kernel32.dll` / `kernelbase.dll`（`ReadFile`、`VirtualAlloc`、`CreateThread`） | **Win32 API，这才是官方稳定 ABI** |
+| — (X11/Wayland 客户端库) | `user32.dll`、`gdi32.dll` → `win32u.dll` → `win32k.sys` | GUI syscall 走另一张表 |
+| libc（C 运行时） | UCRT (`ucrtbase.dll`) + `vcruntime140.dll` | C 运行时只是 Win32 之上的一层，不是系统接口 |
+
+关键结论：**Windows 的稳定 ABI 边界在 DLL 导出函数（kernel32/kernelbase/ntdll），而不在 syscall 指令**。Go 在 Linux 上直接发 syscall、不依赖 libc；在 Windows 上 Go 也必须通过 `kernel32.dll` 调用。静态链接、"不依赖任何 DLL"的程序在 Windows 上不可行——至少要链接 ntdll。
+
+### 一个调用的完整路径
+
+以 `ReadFile` 为例：
+
+```
+ReadFile (kernel32.dll, 转发到 kernelbase.dll)
+  -> 参数转换 (Win32 语义 -> NT 语义，例如 OVERLAPPED -> IO_STATUS_BLOCK)
+  -> NtReadFile (ntdll.dll 存根)
+       mov r10, rcx
+       mov eax, <syscall number>     ; 每个 build 不同
+       test byte ptr [SharedUserData+0x308], 1   ; 是否需要走 int 2e (旧路径/某些虚拟化配置)
+       jne  use_int2e
+       syscall
+       ret
+  ==== ring 0 ====
+  KiSystemCall64 (MSR_LSTAR 指向这里; 开启 KVA shadow 时为 KiSystemCall64Shadow)
+    -> 保存 trap frame，切到内核栈
+    -> 用 eax 低 12 位索引 SSDT (KeServiceDescriptorTable)，
+       bit 12 选择第二张表 (KeServiceDescriptorTableShadow 的 win32k 表)
+    -> 从用户栈拷贝额外参数 (超过 4 个寄存器参数的部分)
+    -> 调用 nt!NtReadFile
+         -> ObReferenceObjectByHandle (句柄 -> FILE_OBJECT，校验访问权限)
+         -> 构造 IRP，IoCallDriver 下发给驱动栈 (见 06 章)
+  <- KiSystemServiceExit / sysret
+```
+
+和 Linux 的对照：
+
+| Linux x86-64 | Windows x64 |
+|---|---|
+| `MSR_LSTAR` → `entry_SYSCALL_64` | `MSR_LSTAR` → `KiSystemCall64` |
+| `sys_call_table[rax]` | `KiServiceTable`（SSDT，存的是相对偏移而非绝对地址） |
+| 参数在 rdi, rsi, rdx, r10, r8, r9 | 参数在 rcx(→r10), rdx, r8, r9 + 用户栈 |
+| 返回 `-errno` | 返回 `NTSTATUS`（32 位，最高两位表示严重级别，`STATUS_SUCCESS = 0`） |
+| 错误由 glibc 写入 `errno` | Win32 层把 `NTSTATUS` 转成 Win32 error code，写入 TEB 的 `LastErrorValue`，通过 `GetLastError()` 读取 |
+| `Documentation/ABI` 保证 syscall 不变 | 只保证 Win32/文档化的 ntdll 导出不变 |
+
+### Nt* vs Zw*
+
+`ntdll.dll` 中 `NtXxx` 和 `ZwXxx` 是同一个存根的两个名字，在用户态没有区别。区别在内核态：
+
+- 驱动调用 `nt!NtXxx`：直接调用实现，`PreviousMode` 保持调用前的值（若来自用户态线程就是 `UserMode`），会对指针参数做探测和访问检查。
+- 驱动调用 `nt!ZwXxx`：经过一个小的系统调用分发桩，把 `PreviousMode` 设为 `KernelMode`，跳过用户指针验证和（部分）访问检查。
+
+所以驱动开发规则：在内核里打开对象用 `ZwCreateFile`，并对内核句柄加上 `OBJ_KERNEL_HANDLE`。Linux 里没有这种区分，内核代码直接调用 `vfs_read`/`filp_open` 等内部函数，而不是走 syscall 入口。
+
+### 为什么 syscall 号不稳定，以及影响
+
+- 微软只把 ntdll 导出视为契约，内核和 ntdll 同版本一起发布，所以 syscall 号可以按字母序或新增函数随意重排。
+- 实际影响：
+  - 不存在 Windows 版 `strace` 那种"按号解码"的工具，必须按 build 建立符号表（如 Process Monitor 是基于驱动/minifilter 观察 I/O 而非 syscall；真正的 syscall 跟踪用 ETW、`NtTrace`、WinDbg 或 DTrace for Windows）。
+  - 安全软件、恶意软件里常见的"direct syscall"技术要在运行时从 ntdll 解析编号（例如读存根里的 `mov eax, imm32`）。
+  - x64 上 **PatchGuard (Kernel Patch Protection)** 禁止修改 SSDT、IDT、GDT 和内核代码，所以 Linux 上那种"hook sys_call_table"的 rootkit/监控方式在 Windows x64 上会触发 0x109 蓝屏。合法的监控通道是 callback（`PsSetCreateProcessNotifyRoutineEx`、`ObRegisterCallbacks`、`CmRegisterCallbackEx`、minifilter）和 ETW。
+
+用 WinDbg 观察（本地内核调试或 LiveKd）：
+
+```
+kd> rdmsr c0000082           ; LSTAR
+kd> ln <value>               ; -> nt!KiSystemCall64 或 KiSystemCall64Shadow
+kd> dd nt!KiServiceTable L4  ; 相对偏移表 (offset << 4 | 参数栈个数)
+kd> u ntdll!NtReadFile        ; 用户态存根中的 syscall 号
+```
+
+## 环境子系统：Win32、POSIX、WSL
+
+NT 的原始设计是一个"人格中立"的内核，上面挂多个**环境子系统**，每个子系统提供一套 API 人格：
+
+| 子系统 | 状态 | 说明 |
+|---|---|---|
+| Windows (Win32) | 唯一必需的子系统 | 用户态服务进程 `csrss.exe` + 子系统 DLL（kernel32/user32/gdi32...）+ 内核 `win32k.sys` |
+| OS/2 | 早已移除 | NT 3.x/4 时代 |
+| POSIX → Interix / SUA (Subsystem for UNIX-based Applications) | Windows 8.1/Server 2012 R2 之后移除 | 一个用户态子系统，用 `psxss.exe` 实现 `fork` 等语义 |
+| WSL1 | 现存，但新部署主推 WSL2 | **Pico process**：内核驱动 `lxss.sys`/`lxcore.sys` 作为 Pico provider，直接接收 Linux syscall 并在 NT 内核上翻译实现。没有 ntdll、没有 PEB 的最小进程 |
+| WSL2 | 主流 | 不是子系统，而是 Hyper-V 轻量虚拟机里跑的真实 Linux 内核（见 [12 章](12-virtualization-containers.md)） |
+
+每个 PE 映像头有 `Subsystem` 字段（`IMAGE_SUBSYSTEM_WINDOWS_GUI` / `_CUI` / `_NATIVE`）。`NATIVE` 映像只链接 ntdll，例如 `smss.exe`、`autochk.exe`——它们在 Win32 子系统还没起来时运行。可以用 `dumpbin /headers x.exe | findstr subsystem` 查看。GUI 和 CUI 的区别只在于启动时是否自动分配控制台，二者都是 Win32 程序（这与 Linux 不同：Linux 上"是否有终端"跟可执行格式无关）。
+
+### csrss.exe：子系统进程
+
+`csrss.exe` (Client/Server Runtime SubSystem) 是 Win32 子系统的用户态部分，每个会话一个。今天它的职责已很少：
+
+- 被通知进程/线程的创建（`CreateProcess` 会通过 ALPC 告知 csrss，见 [03 章](03-process-thread.md)）；
+- 部分控制台支持（Windows 7 起控制台窗口宿主移到 `conhost.exe`）；
+- 关机时向 GUI 进程发送关闭消息、SxS（side-by-side）相关等。
+
+csrss 是**关键进程**（critical process），被杀会立即蓝屏（`CRITICAL_PROCESS_DIED`）。Linux 上没有一个"杀了就 panic"的用户进程，最接近的是 PID 1 退出导致 `Attempted to kill init!` panic。
+
+## 关键系统进程
+
+在 Process Explorer（Sysinternals）中以树状查看。典型的 Windows 11 进程树：
+
+```
+System Idle Process (PID 0)       每个 CPU 一个 idle 线程
+System (PID 4)                    内核线程的宿主
+ ├─ Secure System                 (VBS 开启时) VTL1 安全内核地址空间
+ ├─ Registry                      注册表 hive 的映射内存
+ ├─ Memory Compression            压缩页存储
+ └─ smss.exe                      会话管理器 (master)
+smss.exe (会话 0 的子实例, 已退出) -> csrss.exe (会话 0), wininit.exe
+ wininit.exe
+  ├─ services.exe                 SCM，服务控制管理器
+  │   └─ svchost.exe × N、其他服务进程
+  ├─ lsass.exe                    本地安全机构 (认证、令牌)
+  │   (Credential Guard 时还有 LsaIso.exe trustlet)
+  └─ (fontdrvhost.exe 等)
+smss.exe (会话 1 的子实例, 已退出) -> csrss.exe (会话 1), winlogon.exe
+ winlogon.exe
+  ├─ LogonUI.exe                  登录界面 (按需)
+  ├─ dwm.exe                      桌面窗口管理器 (合成器)
+  └─ userinit.exe (已退出) -> explorer.exe   用户 shell
+```
+
+与 Linux 的映射：
+
+| Windows 进程 | 作用 | Linux 近似 | 差异 |
+|---|---|---|---|
+| System (PID 4) | 所有内核线程（system threads）都属于它；也承载内核模式句柄表 | `kthreadd` (PID 2) 及其子线程 | Linux 每个 kthread 是独立的 task/PID；Windows 只是 System 进程里的线程 |
+| Idle (PID 0) | 每 CPU 的 idle 线程 | swapper/0 (PID 0) | 一致 |
+| Registry | 存放注册表 hive 数据的最小进程（Windows 10 1803 起），以减少内核分页池占用 | 无 | Minimal process：无 PEB、无 ntdll |
+| Memory Compression | 存放压缩页的最小进程 (Win10 起) | zram/zswap | Linux 的压缩池在内核内存，Windows 放在一个进程的用户态地址空间，可以被换出 |
+| smss.exe | 第一个用户态进程；创建分页文件、加载注册表剩余部分、为每个会话创建 csrss/wininit/winlogon | PID 1 (systemd/init) 的早期部分 | 它为每个会话 fork 自身（`RtlCreateUserProcess` 克隆自身副本）再退出 |
+| csrss.exe | Win32 子系统用户态部分，每会话一个 | 无（有些像 X server 的一部分） | 关键进程 |
+| wininit.exe | 会话 0 的初始化：启动 services、lsass | systemd 的系统部分 | 关键进程 |
+| services.exe | SCM，启动并管理服务 | systemd (服务管理部分) | 服务配置在注册表 `HKLM\SYSTEM\CurrentControlSet\Services`，见 [10 章](10-system-mechanisms.md) |
+| svchost.exe | 共享服务宿主，一个进程可承载多个 DLL 形式的服务 | 无直接对应；有点像多个 daemon 合并进一个进程 | Win10 1703 起内存 > 3.5GB 时基本一服务一进程 |
+| lsass.exe | 认证、生成访问令牌、安全策略 | PAM + sssd + polkit 的混合 | 被攻击者最爱 dump 的进程，可开启 PPL / Credential Guard |
+| winlogon.exe | 交互式登录、SAS (Ctrl+Alt+Del)、锁屏 | login/getty + 显示管理器 (gdm) | SAS 由内核键盘驱动保证只能送给 winlogon |
+| dwm.exe | 合成窗口管理器 | Wayland compositor | Windows 8 起不可关闭 |
+| explorer.exe | 桌面 shell | GNOME Shell/桌面环境 | 普通用户进程，杀掉可重启 |
+
+观察手段：`tasklist /svc`、Process Explorer、PowerShell `Get-Process -IncludeUserName`、`Get-CimInstance Win32_Process | select ProcessId,ParentProcessId,Name`。注意 Windows 的父 PID 只是创建时的记录，父进程退出后**不会**重新挂到某个 init 上（不存在 reparent 到 PID 1、也不存在僵尸进程收割的概念，见 [03 章](03-process-thread.md)）。
+
+## 会话、窗口站与桌面
+
+这是 Linux 没有直接对应物的三层容器：
+
+```
+Session (会话)          \Sessions\N，有自己的 csrss、win32k 会话空间、命名对象目录
+ └─ Window Station      WinSta0 (唯一可交互的)、Service-0x0-3e7$ 等；含剪贴板、原子表
+     └─ Desktop         Default、Winlogon (安全桌面)、Screen-saver；窗口、菜单、钩子属于桌面
+```
+
+- **Session**：大致相当于"一个登录/终端会话 + 它的图形栈实例"。远程桌面、快速用户切换都会创建新会话。`query session` 或 `qwinsta` 查看。
+- **Session 0 隔离**（Vista 起）：服务和系统进程跑在 Session 0，第一个交互用户在 Session 1。服务不能再弹窗给用户（旧的"交互式服务"已失效），也不能直接和用户桌面窗口通信。动机是防止 shatter attack（低权限进程给高权限服务的窗口发消息）。Linux 类比：systemd 系统服务与用户的图形会话天然隔离，没有共享"桌面"。
+- **Window Station**：剪贴板、全局原子表、桌面集合的安全边界。只有 `WinSta0` 能接收用户输入和显示。
+- **Desktop**：窗口消息只能在同一桌面内发送；UAC 提示和 Ctrl+Alt+Del 在**安全桌面** (`Winlogon` desktop) 上显示，普通程序无法向其注入输入或截图。`SetThreadDesktop`、`CreateDesktop`；Sysinternals `Desktops` 工具就是用多个桌面实现"虚拟桌面"（注意：Windows 10/11 的任务视图虚拟桌面**不是**这个机制，只是 explorer 的窗口可见性管理）。
+
+此外，会话还决定命名对象命名空间（`Global\` vs `Local\`），见 [02 章](02-objects-handles-registry.md)。
+
+## 驱动：内核模块的对应物
+
+| Linux | Windows |
+|---|---|
+| `.ko` 内核模块 | `.sys` 驱动（PE 格式，链接 `ntoskrnl.exe`、`hal.dll` 等导出） |
+| `insmod`/`modprobe` | 由 SCM 或 I/O 管理器按注册表 `HKLM\SYSTEM\CurrentControlSet\Services\<name>` 加载；手动可用 `sc create x type= kernel binPath= ...` + `sc start x` |
+| `module_init` | `DriverEntry(PDRIVER_OBJECT, PUNICODE_STRING RegistryPath)` |
+| `file_operations` | `DriverObject->MajorFunction[IRP_MJ_*]` 分发表 |
+| `MODULE_LICENSE`、可选签名 | x64 上**强制驱动签名**（Win10 1607 起新驱动需通过微软 portal 签名）；开发用 test signing (`bcdedit /set testsigning on`) |
+| 内核 API 不稳定，模块要与内核版本匹配 | **内核 DDI 稳定**，一个驱动二进制可跨多个 Windows 版本运行 |
+| udev / modalias 匹配设备 | PnP 管理器 + INF 文件匹配硬件 ID |
+| `lsmod` | `driverquery`、`fltmc`（文件系统过滤）、WinDbg `lm`、Sysinternals `Autoruns`(Drivers 页) |
+
+"内核 API 稳定、syscall 不稳定"与 Linux"syscall 稳定、内核内部 API 不稳定"恰好相反，这是两者工程文化差异最集中的体现。驱动模型（WDM、KMDF、UMDF、minifilter）见 [06 章](06-io.md)。
+
+## 启动流程
+
+```
+UEFI 固件
+ -> \EFI\Microsoft\Boot\bootmgfw.efi   (Windows Boot Manager, 读取 BCD 配置存储)
+ -> \Windows\System32\winload.efi      (OS loader)
+      加载 ntoskrnl.exe、hal.dll、SYSTEM hive、boot-start 驱动 (Start=0)
+      (Measured Boot/TPM、Secure Boot 验证签名；VBS 时还加载 hvloader 与 Hyper-V)
+ -> ntoskrnl: KiSystemStartup -> 阶段 0/阶段 1 初始化 (Phase1Initialization)
+      初始化 Mm/Ob/Se/Ps/Io，PnP 枚举，加载 system-start 驱动 (Start=1)
+      创建 System 进程中的线程，启动 smss.exe
+ -> smss.exe: 分页文件、环境变量、KnownDLLs、为会话 0/1 创建子 smss
+      -> 会话 0: csrss.exe + wininit.exe -> services.exe (auto-start 服务, Start=2), lsass.exe
+      -> 会话 1: csrss.exe + winlogon.exe -> LogonUI -> 用户登录 -> userinit -> explorer
+```
+
+| Linux | Windows |
+|---|---|
+| UEFI → shim/GRUB (`grub.cfg`) | UEFI → bootmgfw.efi (BCD，用 `bcdedit` 编辑) |
+| GRUB 加载 vmlinuz + initramfs | winload 加载 ntoskrnl + HAL + boot 驱动 + SYSTEM hive（没有 initramfs，boot-start 驱动由 loader 预加载，相当于"内置模块列表"） |
+| 内核命令行 (`console=`, `init=`) | BCD 选项（`bcdedit /set debug on`、`/set nx`、`/set hypervisorlaunchtype`） |
+| `/sbin/init` = systemd (PID 1) | smss.exe（但它不是所有进程的父进程、也不需要常驻负责收割） |
+| systemd unit 依赖图 | SCM 的服务启动类型 (`Boot`/`System`/`Automatic`/`Delayed`/`Manual`/`Disabled`) + `Group`/`DependOnService` |
+| getty / display manager | winlogon + LogonUI |
+| `systemd-analyze` | `xbootmgr`/Windows Performance Recorder 记录 boot trace，WPA 分析 |
+
+驱动的 `Start` 值：0=boot（winload 加载）、1=system（内核初始化时加载）、2=auto（SCM 启动时）、3=demand、4=disabled。启动问题排查：安全模式（`bcdedit /set {current} safeboot minimal`）、`ntbtlog.txt`（`bcdedit /set bootlog yes`），以及 WinRE（恢复环境，相当于 Linux 的 rescue initramfs）。
+
+"快速启动"(Fast Startup) 默认开启：关机时注销用户会话，然后对会话 0 与内核做 **hibernate**，下次开机直接恢复——这就是为什么"关机再开机"不等于"重启"，驱动更新要用 Restart 才真正生效。
+
+## 版本与 build 号
+
+| 名字 | 内核版本 (`RtlGetVersion`) | 代表 build |
+|---|---|---|
+| Windows 7 / Server 2008 R2 | 6.1 | 7601 |
+| Windows 8.1 / Server 2012 R2 | 6.3 | 9600 |
+| Windows 10 | 10.0 | 10240 (1507) … 19045 (22H2) |
+| Windows Server 2019 / 2022 | 10.0 | 17763 / 20348 |
+| Windows 11 | 10.0 | 22000 (21H2), 22621/22631 (22H2/23H2), 26100 (24H2) |
+| Windows Server 2025 | 10.0 | 26100 |
+
+要点：
+- Windows 10/11 主版本号都是 10.0，区分靠 build 号。用 `winver`、`ver`、`[Environment]::OSVersion`、或注册表 `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion` 的 `CurrentBuild`/`DisplayVersion`/`UBR`。
+- `GetVersionEx` 在 Windows 8.1 起会"撒谎"：程序 manifest 没有声明支持新版本时返回 6.2。要真实版本用 `RtlGetVersion`（ntdll）。这和 Linux `uname -r` 永远诚实不同。
+- 客户端和服务器版共享同一内核源码，区别在于许可/注册表中的产品类型（`ProductType`）和策略调优（如调度时间片、服务器默认更长 quantum）。
+- 版本号以外的维度：SKU（Home/Pro/Enterprise/Server）、Insider channel（Canary 通道 build 号可以比正式版高很多）、`ntoskrnl` 的 checked/free build（checked build 已在 Win10 后停止公开发布）。
+
+## Linux 概念 → Windows 对应物 速查表
+
+| Linux | Windows | 备注 / 类比失效的地方 |
+|---|---|---|
+| 内核 `vmlinux` | `ntoskrnl.exe` + `hal.dll` | |
+| 内核模块 `.ko` | 驱动 `.sys` | 强制签名；内核 DDI 稳定 |
+| syscall ABI | Win32 API (kernel32/kernelbase) | syscall 号不稳定 |
+| glibc | kernelbase.dll + ntdll.dll；C 运行时是 UCRT | |
+| `syscall(2)` 直接调用 | `Nt*` (ntdll) | 部分未文档化，`winternl.h` 只给出一小部分 |
+| `errno` | `GetLastError()` / `NTSTATUS` / `HRESULT` | 三套错误码体系 |
+| PID 1 (systemd) | smss.exe + wininit.exe + services.exe | 没有 reparent/僵尸收割 |
+| `kthreadd` | System 进程 (PID 4) | |
+| systemd 服务 | Windows 服务 (SCM) | [10 章](10-system-mechanisms.md) |
+| `fork()` | 无（`CreateProcess` = spawn） | [03 章](03-process-thread.md) |
+| ELF / `ld.so` | PE/COFF / ntdll 中的 `Ldr*` 加载器 | |
+| `.so` | `.dll` | 导出表按名/序号；没有 PLT 延迟绑定（有 delay-load） |
+| `LD_LIBRARY_PATH` | DLL 搜索顺序（应用目录、System32、PATH...）、KnownDLLs | DLL 劫持问题 |
+| 文件描述符 | HANDLE | [02 章](02-objects-handles-registry.md) |
+| "一切皆文件" | "一切皆对象" (Object Manager) | [02 章](02-objects-handles-registry.md) |
+| `/dev` | `\Device`（对象命名空间） | 用户态通过 `\\.\` 路径访问 |
+| `/etc`、`/proc/sys`、sysfs 配置 | 注册表 | [02 章](02-objects-handles-registry.md) |
+| `/proc`、sysfs 查询 | `NtQuerySystemInformation`、ToolHelp、PSAPI、性能计数器、WMI、ETW | [02 章](02-objects-handles-registry.md) |
+| futex | `WaitOnAddress` / keyed event | [04 章](04-sync-ipc.md) |
+| epoll / io_uring | IOCP / IoRing | [06 章](06-io.md) |
+| 页缓存 | Cache Manager（基于文件映射，按 view 缓存） | [07 章](07-filesystem-cache.md) |
+| ext4 / VFS | NTFS/ReFS + I/O 管理器 + 文件系统过滤驱动 | [07 章](07-filesystem-cache.md) |
+| UID/GID + capabilities | SID + Access Token + 特权 (privileges) | [09 章](09-security.md) |
+| DAC 权限位 | ACL (DACL/SACL)，基于安全描述符 | [09 章](09-security.md) |
+| SELinux/AppArmor | Mandatory Integrity Control、AppContainer | [09 章](09-security.md) |
+| namespaces + cgroups | Silo（Server Silo）+ Job 对象 | [12 章](12-virtualization-containers.md) |
+| cgroups 资源限制 | Job 对象 | [03 章](03-process-thread.md) |
+| D-Bus / UNIX socket RPC | ALPC、COM/RPC | [11 章](11-com-rpc-wmi.md) |
+| softirq / tasklet | DPC | [10 章](10-system-mechanisms.md) |
+| 中断优先级/关抢占 | IRQL | [10 章](10-system-mechanisms.md) |
+| signal | 无直接对应：APC、控制台 Ctrl 事件、窗口消息、`TerminateProcess` | [03 章](03-process-thread.md) |
+| tty / pty | Console (conhost) / ConPTY | |
+| X/Wayland compositor | win32k.sys + dwm.exe | 窗口管理在内核 |
+| strace | ETW、Process Monitor、WinDbg | [13 章](13-tools-debugging.md) |
+| perf / ftrace | ETW + WPR/WPA | [13 章](13-tools-debugging.md) |
+| kdump / crash | 内存转储 (`MEMORY.DMP`) + WinDbg | [13 章](13-tools-debugging.md) |
+| GRUB + kernel cmdline | bootmgr + BCD (`bcdedit`) | |
+| initramfs | boot-start 驱动由 winload 预加载 | |
+| KVM | Hyper-V（type 1，宿主 OS 也在一个分区里） | [12 章](12-virtualization-containers.md) |
+| PAM/sssd | lsass.exe + 认证包 (Kerberos/NTLM) | [09 章](09-security.md) |
+| login/gdm | winlogon + LogonUI | |
+| tty 会话 / logind session | Session（`\Sessions\N`）+ Window Station + Desktop | |
+| `uname -r` | `RtlGetVersion`、`winver`、build 号 | |
+
+## 延伸阅读
+
+- Windows Internals 7th ed. Part 1, Ch.1 Concepts and tools；Ch.2 System architecture（分层、子系统、关键系统进程、Pico 进程）。
+- Windows Internals 7th ed. Part 2, Ch.8 System mechanisms（Trap dispatching、System service handling、SSDT、KiSystemCall64）；Ch.12 Startup and shutdown（UEFI、bootmgr、winload、smss、会话启动、Fast Startup）。
+- Windows 10 System Programming Part 1, Ch.1 Foundations（Windows 架构、API 分层、Native API、Sessions）。
